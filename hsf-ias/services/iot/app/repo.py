@@ -18,6 +18,8 @@ import time
 from hsf_common import db
 from hsf_common.cache import invalidate_prefix
 from hsf_common.crypto import sm3
+from hsf_common.paging import clamp_page
+from hsf_common.scope import FACILITY_PRIORITY, widest_of
 
 from . import decision, metrics, rules, tsdb
 
@@ -608,11 +610,8 @@ SCOPE_TTL = 60.0
 
 
 def jwt_role(user: dict) -> str | None:
-    """JWT roles 列表 → 单角色（iam 登录 roles=[party.role]，五角色取命中首个）。"""
-    for r in ("admin", "town", "village", "keeper", "coop"):
-        if r in (user.get("roles") or []):
-            return r
-    return None
+    """JWT roles 列表 → 单角色（解析规则在 hsf_common.scope，ADR-HSF-035；与 facility 同口径）。"""
+    return widest_of(user.get("roles"), FACILITY_PRIORITY) or None
 
 
 def party_of(user_id: int) -> dict:
@@ -654,9 +653,9 @@ def scope_where(role: str | None, user_id: int, col: str = "village_code") -> tu
     org = party_of(user_id)
     org_code = org.get("org_code") or ""
     if role == "town":
-        return f"{col} LIKE %s", [org_code[:9] + "%"] if org_code else ("1=0", [])
+        return (f"{col} LIKE %s", [org_code[:9] + "%"]) if org_code else ("1=0", [])
     if role == "village":
-        return f"{col} = %s", [org_code] if org_code else ("1=0", [])
+        return (f"{col} = %s", [org_code]) if org_code else ("1=0", [])
     if role in ("keeper", "coop"):
         villages = _villages_for(role, user_id, org_code)
         if not villages:
@@ -669,8 +668,8 @@ def scope_where(role: str | None, user_id: int, col: str = "village_code") -> tu
 # ── 查询（docs/07 §4.6 端点 1/3/4/5 契约；字段口径同 05 §7.1）─────────────────────
 
 def _page(page: int, size: int) -> tuple[int, int]:
-    """分页规约（05 §2.2）：page≥1，顶层 size≤100。"""
-    return max(page, 1), min(max(size, 1), 100)
+    """分页规约（05 §2.2）：page≥1，顶层 size≤100——单一来源见 hsf_common.paging（ADR-HSF-036）。"""
+    return clamp_page(page, size)
 
 
 def register_device(device_code: str, metric: str, village_code: str,

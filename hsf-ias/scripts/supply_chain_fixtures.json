@@ -1,0 +1,35 @@
+{
+  "_note": "supply_chain.py 的自检夹具（数据文件，非可执行代码）。放在 .json 里是刻意的：扫描器只遍历 CODE_EXT，夹具不会被自己扫成违规。",
+  "secret": [
+    {"line": "JWT_SECRET = \"abcdefghijklmno123\"", "expect": true},
+    {"line": "db_password: \"supersecret123\"", "expect": true, "_why": "清单里的明文口令必须命中（R-07：Secret 键值只能是空占位符）"},
+    {"line": "DB_PASS: \"\"", "expect": false, "_why": "空占位符是 gen-secrets.sh 的预期写法"},
+    {"line": "_SM4_KEY_ENV = \"SM4_FIELD_KEY\"", "expect": false, "_why": "env 变量名不是凭据（假阳性守卫）"},
+    {"line": "DEFAULT_PASSWORD = \"hsf@2026\"", "expect": true},
+    {"line": "PEM = \"-----BEGIN PRIVATE KEY-----\"", "expect": true},
+    {"line": "hdr = \"Bearer abcdefghijklmnopqrstuvwxyz0\"", "expect": true}
+  ],
+  "forbidden-dep": [
+    {"line": "const Redis = require('ioredis')", "expect": true},
+    {"line": "redis = new Redis()", "expect": false}
+  ],
+  "cdn-dependency": [
+    {"line": "<script src=\"https://unpkg.com/vue@3\"></script>", "expect": true},
+    {"line": "<script src=\"/static/vendor/vue.js\"></script>", "expect": false}
+  ],
+  "cmd-downlink": [
+    {"line": "cli.publish(\"hsf/cmd/J1/open\", b\"1\")", "expect": true},
+    {"line": "topic = \"hsf/cmd/{deviceCode}/{action}\"  # 常量模板，永不发布", "expect": false}
+  ],
+  "abs-path": [
+    {"line": "p = \"/data/geotiff/S2.tif\"", "expect": true},
+    {"line": "p = \"fixtures/S2.tif\"", "expect": false},
+    {"line": "p = \"C:\\\\work\\\\a.tif\"", "expect": true}
+  ],
+  "ast": [
+    {"rule": "unsafe-call", "src": "import pickle\npickle.loads(b'x')", "expect": 1},
+    {"rule": "unsafe-call", "src": "y = eval('1+1')", "expect": 1},
+    {"rule": "shell-injection", "src": "import subprocess\nsubprocess.run('ls', shell=True)", "expect": 1},
+    {"rule": "clean", "src": "import json\njson.loads('{}')", "expect": 0}
+  ]
+}

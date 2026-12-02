@@ -6,8 +6,9 @@
 #   场景位置：perf/stress.js 的 iot-write 场景（与本 ConfigMap 同源同步原则，本文件不内嵌其脚本）
 #   压测路径：登录态 POST {SIM}/sim/tick?steps=500（直打 sim NodePort 31211——机器流量直连口径，
 #             05 §7 评审 R10；不顶格 TICK_MAX_STEPS=5000，留 10× 余量）
-#   v1.1 混合响应：steps=500>SYNC_MAX(4) → sim 返回 202+jobId 后台发布，k6 轮询
-#             GET /sim/tick/jobs/{jobId} 至 DONE（180s 兜底）；旧同步形态（SIM_ASYNC=off）走 200 分支
+#   v1.1 混合响应：steps=500>SYNC_MAX(4) → sim 返回 202+jobId 后台发布；多副本时 k6 按
+#             jobId 中的 StatefulSet ordinal 通过 sim-svc-0/1 Service 轮询至 DONE（180s 兜底），
+#             不将 202 接受量当成完成量；旧同步形态（SIM_ASYNC=off）走 200 分支
 #   负载模型：constant-vus 4 VU × 每 VU 50 次迭代，迭代间 sleep 5s（iot 缓冲排水），
 #             单迭代发布 500 步×48 台=2.4 万条，总量 4×50×2.4 万=480 万条
 #             （与 docs/07 §3.6"压测余量"容量口径一致）

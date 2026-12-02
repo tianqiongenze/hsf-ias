@@ -35,6 +35,7 @@ def _post(url: str, body: dict | None = None, token: str | None = None) -> tuple
         url, data=json.dumps(body).encode() if body is not None else None,
         headers=headers, method="POST" if body is not None else "GET")
     try:
+        # 取证脚本：目标只为本集群内 gw（上方 BASE 常量），无外部输入参与 URL 构造。
         with urllib.request.urlopen(req, timeout=30) as r:
             return r.status, json.loads(r.read().decode())
     except urllib.error.HTTPError as e:

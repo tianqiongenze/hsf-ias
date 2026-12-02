@@ -2,6 +2,7 @@
 import json
 
 from hsf_common import db
+from hsf_common.paging import clamp_page
 
 from . import metrics
 
@@ -63,6 +64,7 @@ def mark_acked(batch_code: str, receipt: dict) -> None:
 
 
 def tasks_list(state: str | None, page: int, size: int) -> dict:
+    page, size = clamp_page(page, size)  # 修复前 REST 侧完全不钳制（05 号 §2.2，ADR-HSF-036）
     where, args = ("WHERE state=%s", [state]) if state else ("WHERE 1=1", [])
     total = (db.query(f"SELECT count(*) AS n FROM hsf_biz.uplink_task {where}",
                       tuple(args), one=True) or {}).get("n", 0)

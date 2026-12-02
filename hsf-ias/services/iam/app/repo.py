@@ -2,7 +2,9 @@
 
 DDL 冻结于 hsf/docs/04 §3.1~3.3/§4.8；种子基线冻结于 04 号 §9.1（9 组织节点 + 15 演示账号）。
 """
+import re
 import secrets
+from datetime import datetime, timedelta
 
 from hsf_common import db
 from hsf_common.cache import cached, invalidate
@@ -14,6 +16,10 @@ DEFAULT_PASSWORD = "hsf@2026"  # 种子口令（SM3-PBKDF2 派生存储，04 号
 
 MAX_PAGE_SIZE = 100        # 顶层列表分页上限（05 号 §2.2）
 DEEP_PAGE_LIMIT = 10000    # page*size 软约束，越界返回空页（05 号 §2.2）
+
+# ISO8601 时间窗：日期与时刻必须真实存在（由 strptime 复核），偏移量可选 Z / ±HH[:]MM
+_DT_RE = re.compile(r"^(?P<d>\d{4}-\d{2}-\d{2})[T ](?P<t>\d{2}:\d{2}:\d{2})(?:\.\d+)?"
+                    r"(?:(?P<z>Z)|(?P<sign>[+-])(?P<oh>\d{2}):?(?P<om>\d{2}))?$")
 
 DDL = [
     """CREATE TABLE IF NOT EXISTS hsf_md.org(
@@ -181,11 +187,29 @@ def audit_page(user_id, action, time_from, time_to, page: int, size: int):
 
 
 def _to_dt(s: str, field: str) -> str:
-    """ISO8601(+08:00) → DATETIME 可比较串（截 19 位，T→空格），非法即 VALIDATION。"""
-    v = s.strip()[:19].replace("T", " ")
-    if len(v) != 19 or v[4] != "-" or v[7] != "-" or v[10] != " " or v[13] != ":" or v[16] != ":":
+    """ISO8601 → 库内 DATETIME 串（+08:00 本地裸时间，05 号 D-05-6）；非法即 VALIDATION。
+
+    修复前只比形状（截 19 位后逐位查 `-`/`:`）：`aaaa-bb-cc dd:ee:ff`、`2026-99-99` 都能通过，
+    错误推迟到 DB 层变成未处理异常而非 VALIDATION；且非 +08:00 的偏移被静默当作本地时间，
+    查询窗口最多偏移 14 小时（审计取证的时序会错位）。
+    """
+    m = _DT_RE.match(s.strip())
+    if not m:
         raise ValueError(f"{field} 需为 ISO8601 格式（如 2026-11-07T15:04:05+08:00）")
-    return v
+    try:
+        dt = datetime.strptime(f"{m['d']} {m['t']}", "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        raise ValueError(f"{field} 不是有效日期时间：{s}") from None
+    if m["z"]:  # 'Z' 等价于 +00:00，走同一换算
+        return (dt + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
+    if m["sign"] is None:  # 无偏移量：按库内 +08:00 裸时间原样比较（既有口径）
+        return f"{m['d']} {m['t']}"
+    hours, minutes = int(m["oh"]), int(m["om"])
+    if hours > 23 or minutes > 59:
+        raise ValueError(f"{field} 时区偏移非法：{s}")
+    delta = timedelta(hours=hours, minutes=minutes)
+    dt = dt + delta if m["sign"] == "-" else dt - delta  # 先归一到 UTC，再落到 +08:00
+    return (dt + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def create_party(name: str, phone: str, org_code: str, role: str, password: str | None = None):

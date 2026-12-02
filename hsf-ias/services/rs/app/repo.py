@@ -6,6 +6,7 @@ import datetime as dt
 import json
 
 from hsf_common import db
+from hsf_common.paging import clamp_page
 
 from . import metrics, ndvi
 
@@ -104,6 +105,8 @@ def save_vigor(scene_code: str, vigors: list[dict]) -> int:
         return 0
     rows = [(scene_code, v["parcel_code"], v["ndvi_mean"], v["ndvi_min"], v["ndvi_max"],
              v["vigor_level"], v["pixel_count"]) for v in vigors]
+    # 参数化写法：f-string 只拼 %s 占位符**个数**，全部数据经 execute 第二参绑定——无任何
+    # 外部输入进入 SQL 文本本身（扫描器按「execute+f-string」组合模式命中，属误报形态）。
     marks = ",".join(["%s"] * len(rows))
     n = db.execute(f"INSERT IGNORE INTO hsf_biz.rs_vigor(scene_code,parcel_code,ndvi_mean,"
                    f"ndvi_min,ndvi_max,vigor_level,pixel_count) VALUES {marks}", rows)
@@ -159,6 +162,7 @@ def prev_mean(parcel_code: str, before_created: str) -> float | None:
 
 
 def alerts_list(rule_code: str, page: int, size: int, role: str | None) -> dict:
+    page, size = clamp_page(page, size)  # 修复前 REST 侧完全不钳制（05 号 §2.2，ADR-HSF-036）
     where, args = "WHERE a.rule_code=%s", [rule_code]
     total = (db.query(f"SELECT count(*) AS n FROM hsf_biz.alert_record a {where}",
                       tuple(args), one=True) or {}).get("n", 0)

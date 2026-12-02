@@ -1,0 +1,14 @@
+{
+  "purpose": "rest_contract_check.py 的延迟/外呼台账：文档写过但 HSF 自身未注册路由的端点，必须在此声明理由与可回溯的决策引用（E_REST_LEDGER_REF 会核对 ref 是否真的出现在文档里）。台账条目一旦长出路由即报 E_REST_LEDGER_STALE。",
+  "generated_by": "人工登记（不是任何工具的副产物）；核对逻辑见 hsf-ias/scripts/rest_contract_check.py",
+  "entries": [
+    {
+      "method": "POST",
+      "path": "/sim/alerts/{id}/transition",
+      "kind": "deferred",
+      "phase": "P2/三期未定",
+      "reason": "告警状态推进端点自一期起即冻结为 P2，从未注册路由；docs/05 §7.1 端点 6 写'二期实现'而 docs/07 写'二期不实现（iot 无该端点，避免双入口）'，两处口径矛盾，已登记 docs/25 §17.15 与 docs/28 R-37 待产品裁定，不由本台账代为决定。",
+      "ref": "A-05-2"
+    }
+  ]
+}

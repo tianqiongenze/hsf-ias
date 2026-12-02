@@ -2,3 +2,8 @@ __pycache__/
 *.pyc
 node_modules/
 tmp/
+tmp-archive/
+# 工具/扫描器运行态（Mimosa 钩子状态、playwright 取证），不入 git
+.mimosa/
+.playwright-mcp/
+.workbuddy-ai/

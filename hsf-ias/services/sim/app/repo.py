@@ -109,14 +109,16 @@ def active_sensors() -> list[dict]:
                     "FROM hsf_biz.sensor WHERE status='ACTIVE'")
 
 
-def generate_readings(steps: int = 1, sensors: list[dict] | None = None) -> list[tuple]:
+def generate_readings(steps: int = 1, sensors: list[dict] | None = None,
+                      base: "dt.datetime | None" = None) -> list[tuple]:
     """steps 轮 × ACTIVE 设备 → 读数元组列表 (device_code, metric, value, recorded_at,
-    village_code)。recorded_at 步进 1ms（一期同法），保证 iot 侧幂等键可区分。"""
+    village_code)。recorded_at 步进 1ms（一期同法），保证 iot 侧幂等键可区分。
+
+    base 传入=时钟租约结果（clock_lease.lease_base，多副本全局互斥）；
+    None=回退进程内 MONO（单副本/租约降级，v1.0 行为）。"""
     steps = max(1, min(int(steps or 1), TICK_MAX_STEPS))
     sensors = sensors if sensors is not None else active_sensors()
-    # v1.1（ADR-HSF-028）：基点经全局单调取号器预留 n 个步进槽位——并发 tick/心跳
-    # 取号互不重叠，recorded_at 毫秒碰撞（onconflict 8.3%）根因消除
-    base = mqtt_pub.MONO.next_batch(steps)
+    base = base if base is not None else mqtt_pub.MONO.next_batch(steps)
     readings: list[tuple] = []
     for i in range(steps):
         ts = base + dt.timedelta(milliseconds=i)
@@ -126,12 +128,15 @@ def generate_readings(steps: int = 1, sensors: list[dict] | None = None) -> list
     return readings
 
 
-def heartbeat_readings() -> list[tuple]:
-    """心跳一轮（MQTT_INTERVAL 间隔由发布器控制）：每 ACTIVE 设备 1 条，48 条/轮。"""
+def heartbeat_readings(base: "dt.datetime | None" = None) -> list[tuple]:
+    """心跳一轮（MQTT_INTERVAL 间隔由发布器控制）：每 ACTIVE 设备 1 条，48 条/轮。
+
+    多副本运行时由调用方传入 TiDB 全局租约时隙；单副本/兼容测试仍走进程内 MONO。
+    """
     sensors = active_sensors()
     if not sensors:
         return []
-    ts = mqtt_pub.MONO.next()   # v1.1：心跳取号同走单调器（与 tick 批量槽位互斥）
+    ts = base if base is not None else mqtt_pub.MONO.next()
     return [(s["sensor_code"], s["metric"], rules.next_value(s["metric"]), ts, s["village_code"])
             for s in sensors]
 

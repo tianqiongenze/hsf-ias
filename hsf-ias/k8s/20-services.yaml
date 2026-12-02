@@ -259,12 +259,14 @@ kind: Service
 metadata: {name: facility-svc, namespace: hsf-prod, labels: {app: facility-svc, metrics: "true"}}
 spec: {selector: {app: facility-svc}, ports: [{name: http-metrics, port: 8094, targetPort: 8094}]}
 ---
-# ─── sim：IoT 模拟/时序/告警（REST 非 GraphQL，D-05-3；单副本为 tick 节奏幂等前提——06 号 §8.2）───
+# ─── sim：IoT 模拟/时序/告警（REST 非 GraphQL，D-05-3；多副本采用 TiDB 时钟租约）───
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata: {name: sim-svc, namespace: hsf-prod, labels: {app: sim-svc}}
 spec:
-  replicas: 1
+  serviceName: sim-svc
+  replicas: 2
+  podManagementPolicy: Parallel
   selector: {matchLabels: {app: sim-svc}}
   template:
     metadata: {labels: {app: sim-svc}}
@@ -277,8 +279,9 @@ spec:
             podAffinityTerm: {topologyKey: kubernetes.io/hostname, labelSelector: {matchLabels: {app: sim-svc}}}
       containers:
       - name: app
-        # 2026-11-15 部署窗口：R-02 发布侧指标（mqtt_pub 队列/rc 计数）+R-31 decode_token——3.0→3.0.6
-        image: 10.167.2.175:30500/hsf/sim:3.0.9
+        # 2026-11-28 多副本扩容（docs/25 §12→§13 吞吐通道）：Deployment→StatefulSet
+        # replicas=2 + 跨副本 TiDB 时钟租约（clock_lease，D-09）——单副本 MONO 不再全局有序
+        image: 10.167.2.175:30500/hsf/sim:3.0.11
         ports: [{containerPort: 8095}]
         envFrom: [{secretRef: {name: hsf-secrets}}]
         env:
@@ -311,6 +314,24 @@ spec:
   type: NodePort
   selector: {app: sim-svc}
   ports: [{name: http-metrics, port: 8095, targetPort: 8095, nodePort: 31211}]
+---
+# Per-replica job status routes: async job state remains process-local; the k6 acceptance
+# harness reads jobId's StatefulSet ordinal and polls the owning pod through these Services.
+apiVersion: v1
+kind: Service
+metadata: {name: sim-svc-0, namespace: hsf-prod, labels: {app: sim-svc-0}}
+spec:
+  type: ClusterIP
+  selector: {app: sim-svc, statefulset.kubernetes.io/pod-name: sim-svc-0}
+  ports: [{name: http, port: 8095, targetPort: 8095}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: sim-svc-1, namespace: hsf-prod, labels: {app: sim-svc-1}}
+spec:
+  type: ClusterIP
+  selector: {app: sim-svc, statefulset.kubernetes.io/pod-name: sim-svc-1}
+  ports: [{name: http, port: 8095, targetPort: 8095}]
 ---
 # ─── web：纯静态前端（禁 CDN，SVG 一张图回退——CONVENTIONS §2.12）───
 apiVersion: apps/v1
@@ -421,6 +442,9 @@ spec:
         - {name: MQTT_USER, value: "hsf-iot"}
         - {name: MQTT_PASS, valueFrom: {secretKeyRef: {name: hsf-secrets, key: MQTT_PASS_IOT}}}
         - {name: TIMESCALE_PASS, valueFrom: {secretKeyRef: {name: hsf-secrets, key: TIMESCALE_PASS}}}
+        # R-29 safety gate: use only the frozen soil-water formula until an approved,
+        # licensed weather source and its WEATHER_URL/WEATHER_TOKEN contract are configured.
+        - {name: WEATHER_MODE, value: "off"}
         # R-01 刷写多线程（2026-11-15 验收窗口实证 4 worker 缓冲 <2000=刷写瓶颈解除；
         # docs/25 §3.2：本 env 曾以 kubectl set env 临时生效，此处 manifest 固化为唯一事实源——T-3）
         - {name: FLUSH_WORKERS, value: "4"}

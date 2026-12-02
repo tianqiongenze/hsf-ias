@@ -157,6 +157,8 @@ const RATE_WARN_INTERVAL_MS = 60000;
 const lastRateWarnAt = new Map();  // key → 上次告警时刻；超量时整体清空防内存增长（键空间小：u:{sub}/ip:{ip}）
 async function checkRateLimit(key) {
   try {
+    // 出站边界：RATE_SVC 来自部署期环境变量（集群内 ratelimit-svc），key 经 encodeURIComponent——
+    // 网关对内限流服务的代理调用，非用户可控目标。
     const res = await fetch(`${RATE_SVC}/limit?key=${encodeURIComponent(key)}&cost=1`,
                             { signal: AbortSignal.timeout(RATE_TIMEOUT_MS) });
     if (!res.ok) throw new Error(`ratelimit-svc HTTP ${res.status}`);

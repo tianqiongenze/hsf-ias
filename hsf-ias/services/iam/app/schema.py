@@ -6,6 +6,7 @@ Organization 为普通类型非 @key 实体（05 号 D-05-5：无跨子图引用
 import strawberry
 
 from hsf_common.crypto import mask_phone
+from hsf_common.paging import clamp_page
 from hsf_common.web import Exception429, issue_token, require_user
 
 from . import repo
@@ -82,7 +83,7 @@ class PartyPage:
 class AuditLog:
     """审计日志（只读投影；仅插入由各子图写路径落库，04 号 §4.8）。"""
     id: strawberry.ID
-    user_id: str | None
+    user_id: strawberry.ID | None  # 05 号 §3.1 契约：与 party(id:) 同键空间 → ID（第七轮 SDL 一致性检查发现此前实现为 String，属漂移）
     user_name: str | None
     action: str
     object_type: str | None
@@ -152,10 +153,10 @@ class Query:
     @strawberry.field
     def parties(self, info: strawberry.Info, org_code: str | None = None, page: int = 1, size: int = 20) -> PartyPage:
         ctx = require_user(info)
-        size = min(size, repo.MAX_PAGE_SIZE)  # 超限静默取上限（§2.2）
+        page, size = clamp_page(page, size, repo.MAX_PAGE_SIZE)  # 上下界静默钳制（§2.2，ADR-HSF-036）
         prefix = _scope_prefix(repo.party(ctx["user_id"]), org_code)
         total, rows = repo.parties_page(prefix, page, size)
-        return PartyPage(total=total, page=max(page, 1), size=size,
+        return PartyPage(total=total, page=page, size=size,
                          items=[_party_from_row(r) for r in rows])
 
     @strawberry.field
@@ -163,16 +164,16 @@ class Query:
         return _ctx_party(info)
 
     @strawberry.field
-    def audit_logs(self, info: strawberry.Info, user_id: str | None = None, action: str | None = None,
+    def audit_logs(self, info: strawberry.Info, user_id: strawberry.ID | None = None, action: str | None = None,
                    time_from: str | None = None, time_to: str | None = None,
                    page: int = 1, size: int = 20) -> AuditLogPage:
         require_user(info, roles=["admin"])  # 仅 admin（FR-704，越权 FORBIDDEN——评审 R16）
-        size = min(size, repo.MAX_PAGE_SIZE)
+        page, size = clamp_page(page, size, repo.MAX_PAGE_SIZE)
         try:
             total, rows = repo.audit_page(user_id, action, time_from, time_to, page, size)
         except ValueError as e:
             raise Exception429("VALIDATION", str(e))
-        return AuditLogPage(total=total, page=max(page, 1), size=size,
+        return AuditLogPage(total=total, page=page, size=size,
                             items=[_audit_from_row(r) for r in rows])
 
 

@@ -24,6 +24,7 @@ POD="hsf-mosquitto-0"
 
 [ -n "$DEV" ] || { echo "用法: $0 <deviceCode> <mqttPassword> [namespace]"; exit 2; }
 [ -n "$PASS" ] || { echo "用法: $0 <deviceCode> <mqttPassword> [namespace]"; exit 2; }
+[ "$#" -le 3 ] || { echo "用法: $0 <deviceCode> <mqttPassword> [namespace] —— 最多 3 个参数，多给的拒绝而不是忽略" >&2; exit 2; }
 
 command -v kubectl >/dev/null || { echo "❌ 缺 kubectl"; exit 3; }
 

@@ -3,6 +3,11 @@
 #   网关登录取 token → POST /sim/tick 生成时序读数+告警 → 校验传感器 48 台/最新值/告警列表/统计
 # 全部 SEED-OK 才算验收通过；端点契约见 hsf/docs/05 §7.1（sim REST，NodePort 31211，非 GraphQL）
 set -e
+if [ "$#" -gt 0 ]; then
+  echo "seed_sim: 不接受命令行参数——开关是环境变量 GW/SIM/VILLAGE/STEPS/ADMIN_PHONE/ADMIN_PASS" >&2
+  echo "seed_sim: 拒绝而非忽略。带参数时不该继续 POST /sim/tick 写时序数据。" >&2
+  exit 2
+fi
 GW=${GW:-http://10.167.2.175:30090}
 SIM=${SIM:-http://10.167.2.175:31211}
 VILLAGE=${VILLAGE:-53060010101}          # 清溪村（种子 4 村之一，04 号 §9.1）

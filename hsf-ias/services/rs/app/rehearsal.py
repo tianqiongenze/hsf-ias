@@ -25,28 +25,58 @@ FROZEN_LEVELS = {"旺长": 0.60, "正常": 0.40, "偏弱": 0.20}   # 边界值�
 
 
 def validate_scene(scene: dict) -> dict:
-    """统一 scene 字典校验（②步适配报告核心）：行列一致/规模/NDVI 值域统计。"""
-    red, nir = scene["bands"]["red"], scene["bands"]["nir"]
-    h, w = len(red), len(red[0])
-    if len(nir) != h or any(len(r) != w for r in red) or any(len(n) != w for n in nir):
+    """Validate a small JSON/sample scene and report NDVI distribution."""
+    import numpy as np
+    from .ndvi import ndvi_matrix
+
+    red, nir = np.asarray(scene["bands"]["red"], dtype=np.float32), np.asarray(scene["bands"]["nir"], dtype=np.float32)
+    if red.ndim != 2 or nir.shape != red.shape:
         raise ValueError("波段矩阵行列不一致")
+    h, w = red.shape
     if w * h > 262144:
         raise ValueError(f"栅格规模超界 {w}x{h}")
-    vals = []
-    for r_row, n_row in zip(red, nir):
-        for r, n in zip(r_row, n_row):
-            denom = n + r
-            if denom:
-                vals.append((n - r) / (denom + 1e-6))
-    vals.sort()
-    pct = lambda q: vals[min(int(len(vals) * q), len(vals) - 1)] if vals else 0.0
-    return {"sceneCode": scene["sceneCode"], "source": scene.get("source", "SENTINEL"),
-            "width": w, "height": h, "pixels": w * h, "ndvi_valid": len(vals),
-            "ndvi_min": round(vals[0], 4) if vals else None,
-            "ndvi_p25": round(pct(0.25), 4), "ndvi_p50": round(pct(0.50), 4),
-            "ndvi_p75": round(pct(0.75), 4),
-            "ndvi_max": round(vals[-1], 4) if vals else None,
-            "out_of_range": sum(1 for v in vals if v < -1 or v > 1)}
+    valid = scene.get("valid_mask")
+    if valid is None:
+        valid = np.ones((h, w), dtype=bool)
+    else:
+        valid = np.asarray(valid, dtype=bool)
+        if valid.shape != red.shape:
+            raise ValueError("有效像元掩膜与波段网格不一致")
+    values = ndvi_matrix(red, nir)
+    selected = values[valid & np.isfinite(values)]
+    vals = np.sort(selected)
+    pct = lambda q: float(vals[min(int(len(vals) * q), len(vals) - 1)]) if len(vals) else 0.0
+    result = {"sceneCode": scene["sceneCode"], "source": scene.get("source", "SAMPLE"),
+              "width": int(w), "height": int(h), "pixels": int(w * h), "ndvi_valid": int(len(vals)),
+              "ndvi_min": round(float(vals[0]), 4) if len(vals) else None,
+              "ndvi_p25": round(pct(0.25), 4), "ndvi_p50": round(pct(0.50), 4),
+              "ndvi_p75": round(pct(0.75), 4),
+              "ndvi_max": round(float(vals[-1]), 4) if len(vals) else None,
+              "out_of_range": int(np.count_nonzero((vals < -1) | (vals > 1))),
+              "valid_fraction": round(float(len(vals) / max(w * h, 1)), 6)}
+    if scene.get("crs"):
+        result["crs"] = scene["crs"]
+        result["transform"] = list(scene.get("transform", ()))
+        result["metadata"] = scene.get("metadata", {})
+        result["parcel_valid_pixels"] = {code: int((np.asarray(mask, dtype=bool) & valid).sum())
+                                          for code, mask in scene.get("parcel_masks", {}).items()}
+    return result
+
+
+def validate_sentinel2_pair(scene_code: str, red_path: str, nir_path: str,
+                            parcels: list[dict], *, red_scale: float, nir_scale: float,
+                            qa_mask_path: str | None = None) -> tuple[dict, dict]:
+    """Offline/controlled R-30 validation. Does not persist assets or change live thresholds."""
+    from . import ingest, ndvi
+    scene = ingest.geotiff_bands(scene_code, red_path, nir_path, parcels,
+                                 red_scale=red_scale, nir_scale=nir_scale,
+                                 qa_mask_path=qa_mask_path)
+    report = validate_scene(scene)
+    result = ndvi.process(scene, parcels)
+    parcel_ndvi = [float(item["ndvi_mean"]) for item in result["vigors"]]
+    calib = recalibrate(parcel_ndvi) if parcel_ndvi else None
+    return report, {"parcels": result["vigors"], "recalibration": calib,
+                    "note": "离线预演结果；不写线上库、不改线上阈值、不代表真实 Sentinel-2 生产验收"}
 
 
 def recalibrate(ndvi_series: list[float]) -> dict:
@@ -65,7 +95,11 @@ def recalibrate(ndvi_series: list[float]) -> dict:
 
 
 def write_report(scene_report: dict, calib: dict, path: str) -> str:
-    """演练报告落盘（回写 docs/22 附件）。"""
+    """演练报告落盘（回写 docs/22 附件）。
+
+    输入边界：path 由**本机调用方**显式给（离线演练工具，无远端可控路径），open 语义即
+    "写到调用方指定的位置"——CLI 输出契约而非漏洞面。
+    """
     with open(path, "w", encoding="utf-8") as f:
         f.write("# R-30 真实影像接入演练报告\n\n## 适配校验\n\n```json\n")
         f.write(json.dumps(scene_report, ensure_ascii=False, indent=2))

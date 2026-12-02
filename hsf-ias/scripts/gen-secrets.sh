@@ -11,6 +11,11 @@
 #   见 CONVENTIONS §2.18 顺序：组件改密 → 本脚本 → 全量服务滚动）
 # 安全：gen/ 目录写 .gitignore 排除；真值文件 chmod 600；不回显真值（仅键名与长度）
 set -euo pipefail
+if [ "$#" -gt 0 ]; then
+  echo "gen-secrets: 不接受命令行参数——幂等复用时传 ROTATE=1 ACK_ROTATE=1 bash scripts/gen-secrets.sh" >&2
+  echo "gen-secrets: 拒绝而非忽略。带参数时不该往 k8s/gen/hsf-secrets.env 里写新口令或轮换真值。" >&2
+  exit 2
+fi
 cd "$(dirname "$0")/.."
 GEN_DIR=k8s/gen
 VALUES_FILE=$GEN_DIR/hsf-secrets.env

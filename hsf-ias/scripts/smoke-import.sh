@@ -4,6 +4,11 @@
 # 注：web 为 nginx 纯静态镜像（无 app.main），不在 import 冒烟范围，构建时由 Dockerfile 自身保障
 set -e
 set -o pipefail
+if [ "$#" -gt 0 ]; then
+  echo "smoke-import: 不接受命令行参数——开关是环境变量 TAG/BASE_IMAGE" >&2
+  echo "smoke-import: 拒绝而非忽略。带参数时不该继续 docker run 拉起冒烟容器。" >&2
+  exit 2
+fi
 REG=10.167.2.175:30500
 TAG=${TAG:-1.0}
 BASE=${BASE_IMAGE:-$REG/hsf/base:$TAG}

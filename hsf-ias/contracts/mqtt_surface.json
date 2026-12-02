@@ -1,0 +1,50 @@
+{
+  "purpose": "mqtt_topic_check.py 的主题面契约：声明 HSF 拥有哪些 MQTT 命名空间、各自的 broker 授权状态，以及「文档写过但不属于 HSF 主题」的例外。命名空间必须三面（代码模板 / mosquitto ACL / 文档主题）至少有一处证据，否则报 E_MQTT_NS_DEAD；任一面出现未声明的第二段命名空间报 E_MQTT_NS_UNDECLARED；acl=closed 的命名空间若在 ACL 里真的放开可匹配行报 E_MQTT_ACL_OPEN_CONTRADICTION，文档提及它时必须带关闭标记否则 E_MQTT_CLOSED_CLAIM。",
+  "generated_by": "人工登记（不是任何工具的副产物）；核对逻辑见 hsf-ias/scripts/mqtt_topic_check.py，边界口径见 docs/adr/ADR-HSF-041 与 ADR-HSF-018/029/030",
+  "namespaces": [
+    {
+      "ns": "sensor",
+      "acl": "open",
+      "direction": "sim/设备写、iot 读（二期唯一上行数据主题）",
+      "code_ref": "services/sim/app/mqtt_pub.py TOPIC_FMT、services/iot/app/mqtt_sub.py TOPIC_FILTER",
+      "acl_ref": "k8s/30-mqtt.yaml topic write/read hsf/sensor/#、pattern readwrite hsf/sensor/%u/#",
+      "reason": "docs/07 §2.1 主题表与 §2.4 分账号 ACL 冻结，R-20 已实测读写分离",
+      "ref": "ADR-HSF-018"
+    },
+    {
+      "ns": "cmd",
+      "acl": "closed",
+      "direction": "平台 → 设备（下行）",
+      "code_ref": "services/iot/app/control.py CMD_TOPIC_PATTERN（仅常量，运行期恒不发布）",
+      "acl_ref": "无：hsf-ias/k8s/30-mqtt.yaml 中不存在 hsf/cmd 的 topic 行",
+      "reason": "仅预留命名，未实现；无设备清单、无 HAZOP、无现场 owner，ACTUATION_ACCEPTED=False，三期内 ACL 不放开",
+      "ref": "ADR-HSF-030"
+    },
+    {
+      "ns": "alert",
+      "acl": "closed",
+      "direction": "iot → 外部（告警外发）",
+      "code_ref": "无：iot 未实现该主题发布",
+      "acl_ref": "无：hsf-ias/k8s/30-mqtt.yaml 中不存在 hsf/alert 的 topic 行",
+      "reason": "docs/07 §2.1 标注「仅预留」，二期告警通知走 notify 表拉取，移动推送通道未接入；对 D-05-7 的显式修订仍然有效",
+      "ref": "D-05-7"
+    },
+    {
+      "ns": "data",
+      "acl": "closed",
+      "direction": "无：broker 上不存在该通道",
+      "code_ref": "无（`hsf/data` 在仓库里只作为磁盘路径 `/opt/hsf/data/sentinel2` 出现，见 services/rs/app/rehearsal.py:9）",
+      "acl_ref": "无：hsf-ias/k8s/30-mqtt.yaml 中不存在 hsf/data 的 topic 行",
+      "reason": "docs/28 TB-3 曾把上行通道误写为 hsf/data/#，实际发布面是 hsf/sensor/#（第十四轮由 mqtt_topic_check.py 抓出并改回）。登记为 closed 是为保留这条缺陷记录、并防止该命名空间被当成可用通道复用。",
+      "ref": "ADR-HSF-041"
+    }
+  ],
+  "entries": [
+    {
+      "topic": "hsf/hsf-sim/hsf-iot/S530600114213810",
+      "kind": "not-a-topic",
+      "reason": "docs/08 §4 规格② 用 `cut -d: -f1 /mosquitto/data/passwd` 列出用户名时的斜杠简写（hsf、hsf-sim、hsf-iot、设备码四个用户名并列），不是 MQTT 主题；R-20 分账号条目同在一行。",
+      "ref": "R-20"
+    }
+  ]
+}

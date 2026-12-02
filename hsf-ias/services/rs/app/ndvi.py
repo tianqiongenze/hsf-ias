@@ -74,11 +74,14 @@ def parcel_masks(parcels: list[dict], width: int, height: int,
     return masks
 
 
-def aggregate(ndvi: np.ndarray, masks: dict[str, np.ndarray]) -> list[dict]:
-    """按地块聚合 NDVI 统计 + 分级（docs/08 §2.2 ④）。"""
+def aggregate(ndvi: np.ndarray, masks: dict[str, np.ndarray],
+              valid_mask: np.ndarray | None = None) -> list[dict]:
+    """按地块聚合 NDVI；GeoTIFF 场景可同时施加 NoData/cloud/QA 有效像元掩膜。"""
     out: list[dict] = []
     for code, mask in masks.items():
-        vals = ndvi[mask]
+        use = mask if valid_mask is None else (mask & valid_mask)
+        vals = ndvi[use]
+        vals = vals[np.isfinite(vals)]
         if vals.size == 0:
             continue
         mean = float(np.mean(vals))
@@ -92,11 +95,17 @@ def aggregate(ndvi: np.ndarray, masks: dict[str, np.ndarray]) -> list[dict]:
 
 
 def process(scene: dict, parcels: list[dict]) -> dict:
-    """完整解译：波段→NDVI→掩膜→聚合。scene 含 bands(red/nir)/width/height/cell_size_m。"""
+    """Interpret an in-memory scene.
+
+    SAMPLE JSON continues using the ADR-001 approximate parcel mask. The controlled
+    R-30 offline GeoTIFF adapter may supply CRS-aware ``parcel_masks`` and a QA/NoData
+    ``valid_mask``; these are honored here. Persisting large raster assets to TiDB or
+    enabling a live upload API is deliberately not part of this function.
+    """
     ndvi = ndvi_matrix(scene["bands"]["red"], scene["bands"]["nir"])
-    masks = parcel_masks(parcels, scene["width"], scene["height"],
-                         float(scene["cell_size_m"]))
-    return {"vigors": aggregate(ndvi, masks)}
+    masks = scene.get("parcel_masks") or parcel_masks(
+        parcels, scene["width"], scene["height"], float(scene.get("cellSizeM", scene.get("cell_size_m", 10.0))))
+    return {"vigors": aggregate(ndvi, masks, scene.get("valid_mask"))}
 
 
 def fall_alerts(prev_mean: float | None, curr_mean: float) -> bool:

@@ -18,6 +18,7 @@ nir 由 NDVI 定义反解，random.Random(20261108) 确定性种子；SCENE_PLAN
 import json
 import os
 import sys
+from pathlib import Path
 
 _HERE = os.path.dirname(os.path.abspath(__file__))            # services/rs/sample
 _RS = os.path.dirname(_HERE)                                 # services/rs
@@ -47,8 +48,13 @@ def main(argv: list[str]) -> int:
                       for code, ndvi_map in SCENE_PLANS]}
     text = json.dumps(out, ensure_ascii=False)
     if argv and argv[0] not in ("-",):
+        # 输入边界：path 只接受**本机调用方显式给**的输出路径（离线样例生成工具，非对外服务，
+        # 不存在远端可控路径）；resolve 后不再要求它落在仓库内——工具按 CLI 惯例写到调用方
+        # 指定的任意本机位置，这一自由是工具契约而非漏洞面。
         path = argv[0]
-        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+        out_abs = Path(path).resolve()
+        os.makedirs(str(out_abs.parent), exist_ok=True)
+        path = str(out_abs)
         with open(path, "w", encoding="utf-8") as f:
             f.write(text)
         print(f"make_sample: 两景样本已写入 {path}（{W}x{H}，cell={CELL}m）")

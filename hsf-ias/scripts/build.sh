@@ -6,6 +6,11 @@
 # 补丁发布（2026-11-14）：TAG=3.0*（3.0/3.0.1/3.0.2…）均走三期分支；SVCS="gw iot rs uplink"
 #   可只重建变更服务子集（未列出的服务清单 tag 保持原 patch tag——static_gate X-3④ 按 3.0 前缀判一致性）
 set -e
+if [ "$#" -gt 0 ]; then
+  echo "build: 不接受命令行参数（开关只有环境变量 TAG/SVCS/BASE_IMAGE）。写法：TAG=3.0 bash scripts/build.sh" >&2
+  echo "build: 拒绝而非忽略——本脚本没有 --dry-run，带任何参数都不该走到 docker build/push" >&2
+  exit 2
+fi
 REG=10.167.2.175:30500
 TAG=${TAG:-3.0}
 P3=0

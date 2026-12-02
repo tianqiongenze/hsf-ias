@@ -13,6 +13,7 @@ steps≤SYNC_MAX 的同步响应（published 条数——E2E 用例 16 等常规
 """
 import collections
 import queue
+import socket
 import threading
 import time
 
@@ -31,12 +32,14 @@ class PublisherPool:
                  size: int = 4, interval: float | None = None):
         self._size = max(1, int(size))
         self._clients: list[MqttPublisher] = []
+        pod_id = socket.gethostname()
         for i in range(self._size):
             self._clients.append(MqttPublisher(
                 provider if i == 0 else (lambda: []),
                 host, port, user, password,
                 interval=interval if i == 0 else None,
-                client_id=f"hsf-sim-pub-{i}",
+                # MQTT client IDs must be unique across pods as well as within each pool.
+                client_id=f"hsf-{pod_id}-{i}",
                 heartbeat=(i == 0)))
 
     def start(self) -> None:
@@ -84,9 +87,10 @@ class JobManager:
     任务记录保留最近 keep 条（OrderedDict 淘汰），status 对未知/已淘汰 id 返回 None。"""
 
     def __init__(self, pool: PublisherPool, gen, queue_max: int = 8, keep: int = 64,
-                 workers: int = 1):
+                 workers: int = 1, leaser=None):
         self._pool = pool
         self._gen = gen
+        self._leaser = leaser   # 跨副本时钟租约（clock_lease.lease_base）；None=纯 MONO
         self._q: queue.Queue[str] = queue.Queue(maxsize=max(1, int(queue_max)))
         self._keep = max(8, int(keep))
         self._jobs: collections.OrderedDict[str, dict] = collections.OrderedDict()
@@ -102,7 +106,9 @@ class JobManager:
         """入队一个批量发布任务；队列满返回 None（端点转 503 BUSY）。"""
         with self._lock:
             self._seq += 1
-            jid = f"J{time.strftime('%Y%m%d%H%M%S')}-{self._seq:04d}"
+            # 多副本（docs/25 §12）：hostname 尾段进 jid——两副本同秒同 seq 不再碰撞
+            _ord = socket.gethostname().split("-")[-1] if "-" in socket.gethostname() else                 socket.gethostname()[-1]
+            jid = f"J{time.strftime('%Y%m%d%H%M%S')}-{_ord}-{self._seq:04d}"
             self._jobs[jid] = {"jobId": jid, "steps": int(steps), "state": "QUEUED",
                                "published": 0, "error": None}
             while len(self._jobs) > self._keep:      # 淘汰最旧（含未完成的极旧任务不回收
@@ -141,7 +147,13 @@ class JobManager:
                 continue
             self._set(job_id, state="PUBLISHING")
             try:
-                readings = self._gen(job["steps"])
+                if self._leaser is not None:
+                    base = self._leaser(job["steps"])
+                    if base is None:
+                        raise RuntimeError("跨副本时钟租约不可用，任务停止以避免 recorded_at 冲突")
+                    readings = self._gen(job["steps"], base)
+                else:
+                    readings = self._gen(job["steps"])
                 published = self._pool.publish_readings(readings)
                 self._set(job_id, state="DONE", published=int(published))
                 metrics.JOB_DONE.labels(state="done").inc()

@@ -115,31 +115,43 @@ export function tick() {
 }
 
 // iot-write：POST /sim/tick?steps=500 循环（不顶格 TICK_MAX_STEPS=5000，留 10× 余量，§6.3）；
-// v1.1（ADR-HSF-028）混合响应：steps=500>SYNC_MAX(4) → sim 返回 202+jobId 后台发布——
-// k6 轮询 /sim/tick/jobs/{jobId} 至 DONE（180s 兜底），iotPublished 记 published 终值，
-// FAILED/超时计入 check 失败；旧同步形态（SIM_ASYNC=off）走 200 分支不变。迭代间 sleep 5s。
+// v1.1 (ADR-HSF-028) multi-replica: each accepted job is polled through the stable
+// per-pod Service selected from the ordinal embedded in jobId. Never count HTTP 202 as
+// completed work; the run must drain every accepted job before its throughput snapshot.
+const SIM_POD_STATUS = [
+  __ENV.SIM_POD0 || 'http://sim-svc-0.hsf-prod.svc.cluster.local:8095',
+  __ENV.SIM_POD1 || 'http://sim-svc-1.hsf-prod.svc.cluster.local:8095',
+];
 export function iotWrite() {
   const t0 = Date.now();
   const r = http.post(`${SIM}/sim/tick?steps=500`, null, { headers: hdr(), timeout: '120s' });
   if (r.status === 202) {
-    let jobId = '';
-    try { jobId = (r.json() || {}).jobId || ''; } catch (e) {}
-    if (!jobId) { check(r, { 'job-id': () => false }); iotTickDur.add(Date.now() - t0); sleep(5); return; }
-    let done = null;
-    for (let i = 0; i < 60; i++) {                              // 60×3s=180s 兜底
-      sleep(3);
-      const s = http.get(`${SIM}/sim/tick/jobs/${jobId}`, { headers: hdr(), timeout: '30s' });
-      try {
-        const j = s.json();
-        if (s.status === 200 && (j.state === 'DONE' || j.state === 'FAILED')) { done = j; break; }
-      } catch (e) {}
-    }
-    iotTickDur.add(Date.now() - t0);
-    if (done && done.state === 'DONE') {
-      iotPublished.add(done.published != null ? done.published : 24000);
-      check(done, { 'job-done': () => true });
-    } else {
-      check(done, { 'job-done': () => false });                 // FAILED/超时计入 check 失败
+    let j = {};
+    try { j = r.json(); } catch (e) {}
+    const accepted = j.mode === 'async' && (j.steps || 0) === 500 && !!j.jobId;
+    check(j, { 'async-accepted': () => accepted });
+    iotTickDur.add(Date.now() - t0);             // HTTP acceptance latency, not job duration
+    if (accepted) {
+      const ordinal = /^J\d{14}-(\d+)-/.exec(j.jobId);
+      const podIndex = ordinal ? Number(ordinal[1]) : -1;
+      check(j, { 'job-owner-known': () => podIndex >= 0 && podIndex < SIM_POD_STATUS.length });
+      let done = null;
+      if (podIndex >= 0 && podIndex < SIM_POD_STATUS.length) {
+        for (let i = 0; i < 90; i++) {          // 90×2s = 180s upper bound
+          const status = http.get(`${SIM_POD_STATUS[podIndex]}/sim/tick/jobs/${j.jobId}`,
+                                  { headers: hdr(), timeout: '30s' });
+          try {
+            const state = status.json();
+            if (status.status === 200 && (state.state === 'DONE' || state.state === 'FAILED')) {
+              done = state;
+              break;
+            }
+          } catch (e) {}
+          sleep(2);
+        }
+      }
+      check(done, { 'job-done': (x) => !!x && x.state === 'DONE' });
+      if (done && done.state === 'DONE') iotPublished.add(done.published || 0);
     }
   } else {
     const ok = check(r, { 'tick-200': (r) => r.status === 200 });
@@ -147,7 +159,7 @@ export function iotWrite() {
       const j = r.json();
       iotPublished.add(j.published != null ? j.published : (j.inserted != null ? j.inserted : 0));
     } catch (e) {
-      if (ok) iotPublished.add(24000);   // sim:2.0 契约=published（docs/07 §9-⑤）；兜底按 steps×48 计
+      if (ok) iotPublished.add(24000);
     }
     iotTickDur.add(Date.now() - t0);
   }

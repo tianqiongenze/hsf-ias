@@ -66,6 +66,27 @@ class _CountingPub:
         pass
 
 
+def test_pool_client_ids_are_unique_across_pods(monkeypatch):
+    ids = []
+
+    class _Client:
+        def __init__(self, provider, host, port, user, password, **kwargs):
+            ids.append(kwargs["client_id"])
+        def is_connected(self):
+            return True
+        def published_total(self):
+            return 0
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(jobs, "MqttPublisher", _Client)
+    monkeypatch.setattr(jobs.socket, "gethostname", lambda: "sim-svc-1")
+    jobs.PublisherPool(lambda: [], "broker", 1883, "u", "p", size=4)
+    assert ids == ["hsf-sim-svc-1-0", "hsf-sim-svc-1-1",
+                   "hsf-sim-svc-1-2", "hsf-sim-svc-1-3"]
+    assert len(ids) == len(set(ids))
+
+
 def test_pool_shards_readings_round_robin():
     pool = jobs.PublisherPool.__new__(jobs.PublisherPool)       # 绕过真实 paho 构造
     pool._size = 4
@@ -116,6 +137,27 @@ def test_job_lifecycle_queued_publishing_done():
         time.sleep(0.05)
     assert st["state"] == "DONE" and st["published"] == 6
     assert mgr.status("J-nope") is None                         # 未知 id → None（404 口径）
+
+
+def test_job_stops_when_cross_replica_lease_fails():
+    """多副本时租约不可用必须失败关闭，不能回退进程内 MONO 继续发布。"""
+    pool = jobs.PublisherPool.__new__(jobs.PublisherPool)
+    pool._size = 1
+    pub = _CountingPub()
+    pool._clients = [pub]
+    generated = []
+    mgr = jobs.JobManager(pool, lambda n, base: generated.append((n, base)) or [],
+                          leaser=lambda n: None)
+    mgr.start()
+    jid = mgr.submit(10)
+    for _ in range(100):
+        st = mgr.status(jid)
+        if st["state"] in ("DONE", "FAILED"):
+            break
+        time.sleep(0.05)
+    assert st["state"] == "FAILED"
+    assert "时钟租约不可用" in st["error"]
+    assert generated == [] and pub.published_total() == 0
 
 
 def test_job_failure_captured_not_fatal():

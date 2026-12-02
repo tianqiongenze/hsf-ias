@@ -3,6 +3,8 @@ import enum
 
 import strawberry
 
+from hsf_common.paging import clamp_page
+from hsf_common.scope import resolve_role
 from hsf_common.web import Exception429, require_user
 
 from . import domain, repo
@@ -128,16 +130,9 @@ class CreateProjectInput:
     supervisor_id: strawberry.ID | None = None
 
 
-def _role_of(ctx: dict) -> str:
-    for r in (ctx.get("user_roles") or []):
-        if r in ("admin", "town", "village", "keeper", "coop"):
-            return r
-    return ""
-
-
 def _town_guard(ctx: dict, row: dict):
     """town 写范围=本乡镇申报/流转（05 号 §2.4 写归属）；越权记 DENIED 审计。"""
-    if _role_of(ctx) != "town":
+    if resolve_role(ctx) != "town":
         return
     org = repo.party_org(ctx["user_id"]) or ""
     if not org or not row["applicant_org_code"].startswith(org):
@@ -152,7 +147,7 @@ class Query:
     def farm_project(self, info, code: str) -> "FarmProject | None":
         """项目详情（admin/town；其他角色空集——05 号 §2.4；缓存键 4）。"""
         ctx = require_user(info)
-        if _role_of(ctx) not in ("admin", "town"):
+        if resolve_role(ctx) not in ("admin", "town"):
             return None
         r = repo.proj_cached(code)
         return _to_type(_normalize(r)) if r else None
@@ -162,8 +157,8 @@ class Query:
                       page: int = 1, size: int = 20) -> FarmProjectPage:
         """项目分页（admin 全县 / town 本乡镇前缀；village/keeper/coop 空集——05 号 §2.4）。"""
         ctx = require_user(info)
-        page, size = max(page, 1), min(size, 100)
-        role = _role_of(ctx)
+        page, size = clamp_page(page, size)  # 上下界静默钳制（05 号 §2.2，ADR-HSF-036）
+        role = resolve_role(ctx)
         prefix = None
         if role == "town":
             prefix = repo.party_org(ctx["user_id"]) or ""
@@ -178,7 +173,7 @@ class Query:
     def project_transitions(self, info, code: str) -> list[ProjectTransition]:
         """流转留痕时间线（FR-302；admin/town，其他角色空集——05 号 §5.3）。"""
         ctx = require_user(info)
-        if _role_of(ctx) not in ("admin", "town"):
+        if resolve_role(ctx) not in ("admin", "town"):
             return []
         if not repo.get(code):
             raise Exception429("NOT_FOUND", "项目不存在")
@@ -196,7 +191,7 @@ class Mutation:
     def create_project(self, info, input: CreateProjectInput) -> FarmProject:
         """立项（admin/town）：生成 P 编码，初始 RESERVED（FR-301）。"""
         ctx = require_user(info, roles=list(domain.CREATE_ROLES))
-        if _role_of(ctx) == "town":
+        if resolve_role(ctx) == "town":
             org = repo.party_org(ctx["user_id"]) or ""
             if not org or not input.applicant_org_code.startswith(org):
                 repo.audit_denied(ctx, "proj_create", "project", input.applicant_org_code,

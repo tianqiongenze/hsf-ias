@@ -16,6 +16,11 @@
 #          --env="TIMESCALE_PASS=<Secret TIMESCALE_PASS>" -- bash -s < scripts/init-ts.sh
 #      （B 路径容器自带 psql，pod 侧无 kubectl 时自动走直连 DSN：hsf-timescale:5432/hsf_ts）
 set -e
+if [ "$#" -gt 0 ]; then
+  echo "init-ts: 不接受命令行参数——开关是环境变量 NS/TS_HOST/TS_PORT/TS_USER/TS_DB/WAIT_SEC" >&2
+  echo "init-ts: 拒绝而非忽略。本脚本会执行建表/建策略的 DDL，带参数时不该继续往下走。" >&2
+  exit 2
+fi
 NS=${NS:-hsf-prod}
 TS_HOST=${TS_HOST:-hsf-timescale.hsf-prod.svc.cluster.local}   # 同 iot TIMESCALE_DSN 主机（docs/07 §1.4）
 TS_PORT=${TS_PORT:-5432}
@@ -24,6 +29,7 @@ TS_DB=${TS_DB:-hsf_ts}
 WAIT_SEC=${WAIT_SEC:-180}    # pg_isready 等待上限（StatefulSet 首次 initdb 需要时间）
 
 # 密码缺省从 hsf-secrets 读取（docs/07 §1.4：StatefulSet/iot/init-ts.sh 三方共用同一键）
+# 凭据来源：TIMESCALE_PASS 优先取调用方环境，缺省时运行时从集群 Secret 读取——本脚本不写死任何口令。
 if [ -z "$TIMESCALE_PASS" ]; then
   TIMESCALE_PASS=$(kubectl -n "$NS" get secret hsf-secrets -o jsonpath='{.data.TIMESCALE_PASS}' 2>/dev/null | base64 -d)
 fi

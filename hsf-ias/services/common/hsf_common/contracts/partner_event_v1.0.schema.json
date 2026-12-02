@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hsf.invalid/contracts/partner_event_v1.0.schema.json",
+  "title": "HSF partner structured-event contract v1.0 (target candidate, not a published API)",
+  "description": "Per docs/05 12.2 and ADR-HSF-029 4~6. Media bytes, control intent, credentials and filesystem paths must never enter the event body; HSF accepts only authorized structured summaries and opaque evidence references.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contractVersion", "eventId", "sourceSystem", "eventType", "occurredAt",
+    "countyCode", "villageCode", "severity", "confidence", "model", "evidence"
+  ],
+  "properties": {
+    "contractVersion": { "type": "string", "enum": ["1.0"] },
+    "eventId": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "sourceSystem": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "eventType": { "type": "string", "pattern": "^[A-Z][A-Za-z0-9]{2,63}$" },
+    "occurredAt": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?([Zz]|[+-][0-9]{2}:[0-9]{2})$"
+    },
+    "countyCode": { "type": "string", "pattern": "^[0-9]{6}$" },
+    "villageCode": { "type": "string", "pattern": "^[0-9]{9,12}$" },
+    "parcelCode": { "type": ["string", "null"], "pattern": "^L[0-9]{9,17}$", "maxLength": 20 },
+    "severity": { "type": "string", "minLength": 1, "maxLength": 16 },
+    "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "not": { "enum": ["latest", "master", "main", "dev"] }
+        }
+      }
+    },
+    "evidence": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["assetId", "sha256", "mediaType"],
+        "properties": {
+          "assetId": { "type": "string", "pattern": "^[A-Za-z0-9_\\-:.]{8,128}$" },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "mediaType": { "type": "string", "enum": ["image/jpeg", "image/png", "image/tiff", "video/mp4"] }
+        }
+      }
+    },
+    "payload": {
+      "type": "object",
+      "x-maxDepth": 4,
+      "x-disallowedKeys": [
+        "sql", "query", "statement", "ddl", "topic", "mqttTopic", "publish", "command", "cmd",
+        "actuate", "valve", "pump", "spray", "dosage", "credential", "secret", "token",
+        "password", "apiKey", "rawImage", "imageBase64", "videoBytes", "bytes", "blob",
+        "data", "file", "path", "absPath", "localPath"
+      ]
+    }
+  },
+  "x-contract": {
+    "status": "target-candidate",
+    "notPublished": true,
+    "columnLimits": { "sensor_code": 20, "rule_code": 16, "metric": 16, "village_code": 16, "parcel_code": 20 },
+    "maxBodyBytes": 32768,
+    "maxFutureSkewSeconds": 300,
+    "defaultMaxAgeSeconds": 86400,
+    "sensorCodePrefix": "PE-",
+    "projectionTarget": "hsf_biz.alert_record uk_rule_reading",
+    "trigTimeZone": "local-naive(A-04-3, 容器 TZ=Asia/Shanghai)"
+  }
+}

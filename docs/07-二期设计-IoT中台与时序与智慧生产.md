@@ -101,6 +101,23 @@ TiDB(既有) :4000 ── hsf_md/hsf_biz 读写照旧；hsf_ts 二期零写入�
 - `{deviceCode}` = `hsf_biz.sensor.sensor_code`（11 位 S 码，04 §2.2 冻结）；`{metric}` ∈ 04 §4.7 冻结 6 类。iot 对未知 deviceCode/metric 的消息：**丢弃 + 计数** `hsf_iot_mqtt_invalid_total`（不做动态注册，设备准入仍走台账）。
 - `{deviceCode}/{metric}` 二级通配订阅 `hsf/sensor/+/+`（CONVENTIONS-P2 T-2 原文）。
 
+**§2.1.1 本表已机器化（第十四轮，ADR-HSF-041）**：上面的主题表、`services/**` 里的 `TOPIC_*` 常量与
+`hsf-ias/k8s/30-mqtt.yaml` 的 mosquitto 授权块，由同一条门禁三方对齐——文档写过的主题必须有代码模板或
+ACL 覆盖，代码里的模板必须被文档写过，`acl: open` 的模板必须真有授权行，而声明为 `acl: closed` 的
+`hsf/cmd`、`hsf/alert` 一旦出现可匹配的 read/write 行即红（不是"没人写文档"，是"授权被悄悄放开"）：
+
+```bash
+PYTHON=/绝对路径/hsf/.venv-hsf/Scripts/python.exe
+bash hsf-ias/scripts/ci.sh contract          # 已并入 contract 段，随 all 一起跑
+python hsf-ias/scripts/mqtt_topic_check.py selftest   # 29 例合成仓库夹具，含三条"面为空必红"
+python hsf-ias/scripts/mqtt_topic_check.py check .    # 三方核对，仓库根必须是 hsf/
+```
+
+命名空间与例外的唯一来源是 `hsf-ias/contracts/mqtt_surface.json`（人工登记，不是工具副产物）：
+每条声明带 `acl` 状态、理由与可回溯 `ref`，`ref` 在文档里查不到即 `E_MQTT_LEDGER_REF`；
+文档里出现未声明的第二段命名空间即 `E_MQTT_NS_UNDECLARED`，声明了却三面皆无证据即 `E_MQTT_NS_DEAD`。
+`$SYS/broker/#` 属 broker 内部面，计入授权行统计但不参与命名空间判定。
+
 ### 2.2 消息 payload（冻结）
 
 ```json
@@ -455,7 +472,7 @@ location /iot/ {             # mobile/admin 调 iot（同源免跨域）
 
 | # | 方法/路径 | 入参 | 出参（200） | 说明 |
 |---|---|---|---|---|
-| 1 | `GET /limit` | `key`（必填，调用方已归一化的限流键）、`cost`（默认 1） | `{"allowed": true|false, "remain": <int>}` | 固定窗口判定；`remain`=本窗口余量（耗尽后为 0） |
+| 1 | `GET /limit` | `key`（必填，调用方已归一化的限流键）、`cost`（默认 1） | `{"allowed": true\|false, "remain": <int>}` | 固定窗口判定；`remain`=本窗口余量（耗尽后为 0） |
 | 2 | `GET /healthz` / `GET /metrics` | — | ok / Prom text | 探针不依赖 Redis（进程存活即 200）；/readyz 校验 Redis |
 
 固定窗口实现（workflow-p2 口径的原子化实现，§9-⑥）：
@@ -659,3 +676,67 @@ async function checkLimit(key) {                             // RATE_MODE=svc（
 | V2-14 | 同源反代 | E2E 用例 19 通过；web 三页 + 设备页签 + 移动端通知/建议卡 200 | §4.7 |
 | V2-15 | 回滚演练 | gw 切 `RATE_MODE=local` 演练通过并还原；整体回滚步骤（§8）文档化于 docs/21 | §8 |
 | V2-16 | 观测接入 | Prometheus targets 含 iot/ratelimit 全 UP；Grafana 可查 hsf_iot_* 指标 | §1.3/§4.1 |
+
+---
+
+## 11. R-29 真实气象源启用门禁（适配代码不等于生产数据源）
+
+> 现行本地适配器位于 `services/iot/app/et0.py`；生产/缺省模式为 `WEATHER_MODE=off`，冻结的土壤水分公式仍是建议值的基线。当前工作区存在 canonical HTTPS 适配路径；没有真实供应商订阅、API credentials、分村坐标，也没有线上镜像发布证据。不得切到 `stub` 或仅凭 mock 测试验收 R-29。
+
+### 11.1 数据契约
+
+| 字段 | 单位 / 约束 | 业务用途 |
+|---|---|---|
+| `t_max`, `t_min` | °C；有限值且 `t_max >= t_min` | 饱和水汽压估算 |
+| `rh_mean` | %，0–100 | 实际水汽压 |
+| `u2` | m/s，2m 高度风速 | 空气动力项 |
+| `rs` | MJ/m²/day，0–60 | 日太阳辐射；禁止把 W/m² 瞬时值当日累计值 |
+| `doy` | 年积日 1–366 | FAO-56 日地外辐射项 |
+| `observed_on`（或 `date`） | `YYYY-MM-DD`，**必须等于请求日期** | 新鲜度下限：缺失或与请求日不符即判"不可用/数据过期"（`et0.http_daily_weather` 已强制） |
+| `generated_at` | ISO-8601，可选；存在时受 `WEATHER_MAX_AGE_HOURS`（缺省 48h）约束 | 发布时刻追溯，防"当日日期但陈旧生成" |
+| 来源分级 | 适配层输出 `data_class = NONE / SYNTHETIC / REAL` | `advice_et0_mm()` 只让 `REAL` 进入灌溉建议；合成值永不出现在建议量（§13.2 原则 5） |
+| 其余 site/product metadata | 站点/格点、经纬度、观测/预报、valid time、单位字典、质量码、provider/product/version | **尚未强制**，仍属 R-29 DoR：来源/范围/新鲜度必须可区分，不能只以"天气"统称不同时间语义 |
+
+### 11.2 启用门禁
+
+1. 业务方/数据负责人确认中国气象数据网或其他依法获准来源的产品、商业/再分发许可、覆盖网格/站点、更新时刻/历史回溯和 SLA；平台申请/授权由用户持有人执行。
+2. 每个管理单元配置可审核的经纬度/高程/坐标参考；不能用单个默认点冒充全县/全村数据。经纬度需符合相应的业务坐标体系及地图合规要求。
+3. provider adapter 将实际字段严格映射到 §11.1 canonical units；供应商没有 `rs` 时只有经审定的 FAO 推导/补算方法才允许，写明估算来源与误差，不可静默给常量。
+4. 上游请求 TLS、token 存 Kubernetes Secret、请求超时/节流/审计、受控站点 allowlist；供应商 outage、超时、过期、缺字段和质量码失败均返回“不可用/数据过期”状态。不能切到 synthetic weather，也不能伪装为 `off` 但仍计算出观测修正值。
+5. 用同期本地站观测/人工灌溉记录与冻结公式做留出集回测；阈值、误差、偏差、数据覆盖率经农艺负责人和业务负责人签字后才允许启用，先选村灰度并有一键回 `off` 计划。
+
+### 11.3 验收证据
+
+- API 产品/许可及字段字典归档（敏感凭证不入 Git）；站点坐标数据来源和 owner 记录；样本响应脱敏后保留。
+- ET₀ 的 FAO-56 基准、单位换算、缺字段/超时/过期/错误质量码/负值与坐标边界测试；与真实数据回测及业务签字。
+  2026-11-30 本地侧已覆盖：FAO-56 例 18 数值、范围/负值/坐标边界、HTTPS 强制、缺 `observed_on`、日期不符、
+  `generated_at` 超龄、不回退 stub、来源分级与"合成值不进建议链路"，并由 AST 测试证明 `app/repo.py`
+  写路径未引用气象层（未引入外部 HTTP 依赖）；真实回测与签字仍缺（`test_et0.py` 17 例）。
+- 运行级对照：source/provider/product/valid_at/fetched_at、缓存年龄、请求失败率、建议采用 source 的比例、fail-closed 数量；有审计、告警与 rollback 到冻结公式证据。
+- 真实 source 上线前保持 `WEATHER_MODE=off`；任何 real mode 切换走 ADR/Secret 变更/灰度发布，不在本地开发环境外联生产 provider。
+
+---
+
+## 12. HSF 水肥执行下行——受控增量的安全架构门禁（尚未实现）
+
+> `hsf/cmd/{deviceCode}/{action}` 仅是 §2.1 预留名；§2.4 ACL 明确三期不开放。现有 `irrigation_advice` 是**人工作业参考建议**，不是 PLC 命令。本文仅定义实施前安全设计，所有 MQTT command topics / broker ACL / API 均保持关闭。
+
+### 12.1 权责与状态机（目标契约，需 HAZOP/业务评审）
+
+| 阶段 | 目标状态 | 必要证据/门禁 |
+|---|---|---|
+| 建议 | `ADVICE_OPEN` | sensor/天气/RS 来源有效；建议含所用公式与参数版本、数据时间和置信/质量状态 |
+| 人工审批 | `APPROVED` / `REJECTED` | 具有地块/设备范围的授权操作人；水权、泵站/渠系权限及配额校验；高风险动作可要求双人审批 |
+| 安全校验 | `VALIDATED` / `BLOCKED` | 设备/地块绑定、设备在线、阀门/泵状态、流量/压力/水源、速率与时长上下界、天气/冻害禁用策略、急停和人工覆盖状态全校验 |
+| 下发 | `QUEUED` → `SENT` | 命令 UUID 幂等、目标与有效期签名、双向认证设备 identity、短 TTL、防重放、最小 ACL；只在获批试验 broker/设备上运行 |
+| 回执与核验 | `ACKED` → `VERIFIED` / `FAILED` | 设备 ACK、实测流量/阀门状态与期望值对账；超时/偏差自动停止并通知，留审计/操作者/模型与数据版本 |
+| 取消/人工接管 | `CANCELLED` / `MANUAL_OVERRIDE` | 现场急停优先于平台、命令可撤销、断网/时钟不一致/传感器陈旧/上游故障时 fail-safe 停止 |
+
+### 12.2 不可越过的生产门禁
+
+- 先有泵站/阀门/计量器硬件登记、控制器/PLC 协议、设备认证与证书轮换、失联安全状态和安装验收；仅凭 MQTT topic 不构成物理安全控制。
+- 完成控制危害分析/HAZOP（干转/超压/过灌/无水/冻害/误地块/重放/断网）、水量/电气安全、责任人与人工运行 SOP 的批准；策略需农业/水利业务负责人、现场管护人、平台安全负责人签字。
+- 先 shadow mode（仅计算、不下发），再 HIL/封闭测试台，再小范围有人监护试点；每阶段有故障注入、最大连续时长/水量限制、急停演练、回滚到人工操作与事件复盘。
+- 开放命令前新增并评审 ADR、D-07 契约版本、命令表/审计表、签名身份和 ACL；建立下发/ACK/失败率、命令延迟、超限拦截和执行偏差监控。严禁外部 AI/video 项目越过人工审批直接控制设备。
+
+**验收要求**：无设备或 HAZOP/批准记录 → 不发布 `hsf/cmd`、不执行实体阀泵；组件通过 mock 单测也不能宣称实机控制完成。

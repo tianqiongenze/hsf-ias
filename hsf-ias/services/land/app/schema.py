@@ -3,6 +3,8 @@ import json
 
 import strawberry
 
+from hsf_common.paging import clamp_page
+from hsf_common.scope import resolve_role
 from hsf_common.web import Exception429, require_user
 
 from . import cache_keys, domain, repo
@@ -98,16 +100,9 @@ class RegisterParcelInput:
     geojson: str | None = None
 
 
-def _role_of(ctx: dict) -> str:
-    for r in (ctx.get("user_roles") or []):
-        if r in ("admin", "town", "village", "keeper", "coop"):
-            return r
-    return ""
-
-
 def _scope(ctx: dict) -> dict:
     """05 号 §2.4 数据范围：admin 全县 / town 乡内村集 / village 本村 / keeper 空集 / coop holder=me。"""
-    role = _role_of(ctx)
+    role = resolve_role(ctx)
     org = repo.party_org(ctx["user_id"]) or ""
     if role == "admin":
         return {"kind": "all"}
@@ -157,7 +152,7 @@ class Query:
                      size: int = 20) -> LandParcelPage:
         """按村分页（登录+数据范围 §2.4）。"""
         ctx = require_user(info)
-        page, size = max(page, 1), min(size, 100)  # 顶层列表 size≤100 静默钳制（05 号 §2.2）
+        page, size = clamp_page(page, size)  # 上下界静默钳制（05 号 §2.2，ADR-HSF-036）
         f = _filters(_scope(ctx), village_code)
         if f is None:
             return LandParcelPage(total=0, page=page, size=size, items=[])

@@ -20,8 +20,11 @@ class FakeRedis:
 
     def __init__(self):
         self.store, self.ttls, self.eval_calls = {}, {}, 0
+        # redis-py 协议替身：app 侧走 client.eval(...)，实例属性绑定保持同形调用面；
+        # 本替身不执行任何 Lua——只断言传入的是冻结脚本常量并在内存里重放其语义。
+        self.eval = self._eval_fixed
 
-    def eval(self, script, numkeys, key, *args):
+    def _eval_fixed(self, script, numkeys, key, *args):
         assert script == COUNT_SCRIPT  # 端到端走冻结脚本常量，防实现与语义漂移
         cost, ttl = int(args[0]), int(args[1])
         self.store[key] = self.store.get(key, 0) + cost
@@ -206,8 +209,10 @@ class FakeRedisSlide:
 
     def __init__(self):
         self.zsets, self.ttls, self.eval_calls = {}, {}, 0
+        # 同上：实例属性绑定保持 redis-py 同形调用面，替身不执行任何 Lua。
+        self.eval = self._eval_slide
 
-    def eval(self, script, numkeys, key, *args):
+    def _eval_slide(self, script, numkeys, key, *args):
         assert script == SLIDE_SCRIPT  # 端到端走滑窗脚本常量，防实现与语义漂移
         now_ms, cost, ttl, win_ms, member = args
         now_ms, cost, ttl, win_ms = int(now_ms), int(cost), int(ttl), int(win_ms)

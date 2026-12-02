@@ -31,11 +31,20 @@
                           快照建议落 docs/adr/ 或 docs/23 附录取证）；R-12 enable_federation_2 门禁项
                           （检查项 7）已并入本清单
 
-用法：python static_gate.py [--root 仓库根]（默认脚本上级目录）
+ 15. 扫描面为空 —— `files=0` 必红（第十三轮「扫不到东西不得报绿」口径补到本门禁自己头上）
+ 16. selftest（第十八轮）—— 规则名从**本文件源码**的 `findings.append(("名字", …))` 字面量自述，
+     损坏夹具必须把每一条打红一次；新增规则却没配红证明 → selftest 当场变红。在此之前，
+     本门禁的 `violations=0` 只被证明过"这次没响"，从未被证明过"规则会响"。
+
+用法: static_gate.py [check [--root 仓库根]] | [selftest]（默认 check，仓库根默认脚本上级目录）
 """
 import argparse
+import ast
+import contextlib
+import io
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 # Windows GBK 控制台兼容：强制 UTF-8 输出，异常字符降级不抛错
@@ -44,6 +53,34 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 SELF = Path(__file__).resolve()
+
+# ── 命令面自述（第十八轮，G-21 收口 / ADR-HSF-045）───────────────────────────────
+# 与其它门禁同一惯用法：模式清单、用法文案、参数上下界三处同源，`arg_probe.py` 与 `doc_surface.py`
+# 都从这里读，不留第二份清单。`ARG_SPEC = {mode: (min, max)}` 是本轮补上的**下界**——ADR-HSF-042
+# 的守卫只数 `ARG_HINTS` 的方括号，能表达"最多给几个"，表达不了"必须给几个"，且把 `--root 值`
+# 这种旗标-取值对误计为位置参数。旗标与位置参数在此分开计数。
+USAGE_MODES = ("check", "selftest")
+ARG_HINTS = {"check": " [--root 仓库根]", "selftest": ""}
+ARG_SPEC = {"check": (0, 0), "selftest": (0, 0)}
+USAGE = "用法: static_gate.py " + " | ".join("[%s%s]" % (m, ARG_HINTS[m]) for m in USAGE_MODES)
+BRACKET_RE = re.compile(r"\[([^\]]*)\]")
+
+
+def advertised_positional(mode: str) -> int:
+    """用法文案里**位置参数**的方括号数（`[--root …]` 这类以 `--` 开头的是旗标，不计）。"""
+    return sum(1 for inner in BRACKET_RE.findall(ARG_HINTS.get(mode, "")) if not inner.startswith("--"))
+
+
+def arity_error(mode: str, extra: int) -> bool:
+    """上界：多给的位置参数一律拒绝——被忽略的参数等于「CI 里怎么写都绿」（ADR-HSF-040/042）。
+    本门禁没有"必须给参数"的模式，故只用上界；下界随 `ARG_SPEC` 的 min 一起留给需要的工具
+    （`conformance.py samples <目录>` 一类），不在此放一段无人走的代码。"""
+    return extra > ARG_SPEC.get(mode, (0, 0))[1]
+
+
+# 规则定义文件自身：这些文件按设计必须写出被禁字面量（黑名单表/自检夹具），
+# 只对"引用型"规则（CDN、ioredis）豁免；其余检查照常执行。豁免范围在证据里可核对。
+DETECTOR_SOURCES = {"static_gate.py", "supply_chain.py", "supply_chain_fixtures.json"}
 
 # 各规则作用的文件后缀
 EXT_ALL = {".py", ".sql", ".sh", ".js", ".ts", ".html", ".css", ".yaml", ".yml"}
@@ -97,9 +134,18 @@ def iter_files(root: Path):
         rel = p.resolve()
         if rel == SELF:                      # 门禁自身含规则字面量，跳过
             continue
-        if any(part in (".git", "node_modules", "__pycache__", ".zcode") for part in p.parts):
+        if any(part in (".git", "node_modules", "__pycache__", ".zcode", "logs")
+               for part in p.parts):
+            continue
+        # 运行期日志不属评审面：放在仓库根的临时日志曾把 files 计数抬高 1，使指标随操作而漂移
+        if p.suffix.lower() in (".log", ".pyc"):
             continue
         yield p
+
+
+def _is_detector_source(path: Path) -> bool:
+    """规则定义文件（黑名单表/自检夹具）按设计含有被禁字面量——引用型规则对其豁免。"""
+    return path.name in DETECTOR_SOURCES and path.parent.name == "scripts"
 
 
 def check_file(path: Path, findings: list):
@@ -128,7 +174,7 @@ def check_file(path: Path, findings: list):
                 and not line.lstrip().startswith(("#", "--", "//")):
             findings.append(("JSONResponse*generate_latest", f"{path}:{lineno}", line.strip()[:120]))
         # 6. CDN 引用
-        if ext in EXT_WEB:
+        if ext in EXT_WEB and not _is_detector_source(path):
             hit = next((d for d in CDN_PATTERNS if d.lower() in low), None)
             if hit is None and re.search(r"(?<![\w.])cdn\.[\w-]+\.(com|net|org)", low):
                 hit = "cdn.*"
@@ -137,7 +183,7 @@ def check_file(path: Path, findings: list):
         # 8. ioredis 使用（P2/T-3 红线：二期一律不用；使用形态=import/require/依赖键，
         #    注释与自动生成锁文件豁免——IOREDIS_RE 命中即真实引用）
         if (ext in EXT_ALL or ext == ".json") and path.name not in LOCK_FILES \
-                and IOREDIS_RE.search(line):
+                and not _is_detector_source(path) and IOREDIS_RE.search(line):
             findings.append(("ioredis", f"{path}:{lineno}", line.strip()[:120]))
     # 5 的跨行形态（JSONResponse(...) 括号内换行跟 generate_latest）
     if path.suffix.lower() in EXT_CODE and JSON_METRICS_RE.search(text):
@@ -362,6 +408,78 @@ def check_uplink_transport(root: Path, findings: list):
                          "未含 StubTransport（V-3：内网口径的确定性回执实现）"))
 
 
+def check_role_scope_single_source(root: Path, findings: list):
+    """ADR-HSF-035：多角色数据范围解析规则只允许定义在 hsf_common/scope.py。
+
+    子图各自复制该算法时，一旦按令牌 user_roles 的数组顺序取第一个命中角色，
+    同一主体的可见范围会随签发顺序漂移（land/project 已修复的真实缺陷）。
+    规则：scope.py 必存在且含两套优先级表 + resolve_role/widest_of；services/*/app 下任何文件
+    出现 `def _role_of`、本地优先级表或内联五角色优先级元组即为违规（一律改用共享来源）。"""
+    base = root / "services" / "common" / "hsf_common" / "scope.py"
+    if not base.is_file():
+        findings.append(("角色解析单一来源", "services/common/hsf_common/scope.py:0",
+                         "scope.py 缺失（ADR-HSF-035：解析规则集中于 hsf_common）"))
+        return
+    text = base.read_text(encoding="utf-8", errors="ignore")
+    for needle in ("ROLE_PRIORITY", "FACILITY_PRIORITY", "def resolve_role", "def widest_of"):
+        if needle not in text:
+            findings.append(("角色解析单一来源", f"{base}:0",
+                             f"scope.py 缺 {needle}（ADR-HSF-035 定义的解析来源）"))
+    dup_re = re.compile(r'^\s*def _role_of\b|^\s*(ROLE|FACILITY)_PRIORITY\s*='
+                        r'|\(\s*"admin",\s*"town",\s*"village",\s*"(?:keeper|coop)",\s*"(?:coop|keeper)"\s*\)',
+                        re.M)
+    for p in sorted((root / "services").glob("*/app/**/*.py")):
+        if "__pycache__" in p.parts:
+            continue
+        src = p.read_text(encoding="utf-8", errors="ignore")
+        m = dup_re.search(src)
+        if m:
+            lineno = src[:m.start()].count("\n") + 1
+            findings.append(("角色解析单一来源", f"{p}:{lineno}",
+                             "子图自带角色优先级表/解析定义，应改用 hsf_common.scope（ADR-HSF-035）"))
+
+
+def check_paging_single_source(root: Path, findings: list):
+    """ADR-HSF-036：分页边界钳制只允许定义在 hsf_common/paging.py。
+
+    修复前三类形态并存（`min(size, 100)` 只钳上界、rs/uplink 干脆不钳、`min(max(size,1),100)` 正确），
+    负数 size/page 会以 `LIMIT -3 OFFSET -3` 变成 MySQL 1064，无上限则以 `LIMIT 100000000` 全表拉取。
+    规则：① paging.py 必存在且含 clamp_page/MIN_SIZE/DEFAULT_MAX_SIZE；② services/*/app 出现
+    `min(size`（只钳上界）或 `min(max(size`（本地副本）即违规；③ 构造 `OFFSET %s` 的服务必须
+    在本服务 app 树内引用 clamp_page（钳制位置在入口层，仓储消费已钳制值）。"""
+    base = root / "services" / "common" / "hsf_common" / "paging.py"
+    if not base.is_file():
+        findings.append(("分页钳制单一来源", "services/common/hsf_common/paging.py:0",
+                         "paging.py 缺失（ADR-HSF-036：边界规则集中于 hsf_common）"))
+        return
+    text = base.read_text(encoding="utf-8", errors="ignore")
+    for needle in ("def clamp_page", "MIN_SIZE", "DEFAULT_MAX_SIZE"):
+        if needle not in text:
+            findings.append(("分页钳制单一来源", f"{base}:0", f"paging.py 缺 {needle}"))
+    local_re = re.compile(r"\bmin\(\s*(?:max\(\s*)?size\b")
+    for svc_dir in sorted((root / "services").iterdir()):
+        if not (svc_dir / "app").is_dir():
+            continue
+        files = [p for p in sorted((svc_dir / "app").rglob("*.py")) if "__pycache__" not in p.parts]
+        srcs = {p: p.read_text(encoding="utf-8", errors="ignore") for p in files}
+        for p, src in srcs.items():
+            m = local_re.search(src)
+            if m:
+                lineno = src[:m.start()].count("\n") + 1
+                findings.append(("分页钳制单一来源", f"{p}:{lineno}",
+                                 "本地分页钳制副本（只钳上界或自带下界写法），应改用 "
+                                 "hsf_common.paging.clamp_page（ADR-HSF-036）"))
+        # 边界钳制落在服务的入口层（子图 schema / REST main），仓储层消费已钳制的值：
+        # 故按服务粒度要求"至少一处 import clamp_page"，而不是要求每个建 OFFSET 的文件重复钳制。
+        # 只认真实 import 语句——否则"调用点写了名字但没导入"（NameError）会骗过本规则。
+        builds_offset = any("OFFSET %s" in src for src in srcs.values())
+        imports_clamp = re.compile(r"^\s*from hsf_common\.paging import .*\bclamp_page\b", re.M)
+        if builds_offset and not any(imports_clamp.search(src) for src in srcs.values()):
+            findings.append(("分页钳制单一来源", f"{svc_dir / 'app'}:0",
+                             "该服务构造 OFFSET 分页但未 import hsf_common.paging.clamp_page"
+                             "（page=0 → 负 OFFSET，size 无上限 → 全表拉取；ADR-HSF-036）"))
+
+
 def check_manifest_p3_tags(root: Path, findings: list):
     """X-3④/U-2：20-services.yaml 中三期重建镜像（gw/sim/iot/web/rs/uplink）必须 tag=3.0。"""
     yml = root / "k8s" / "20-services.yaml"
@@ -376,12 +494,9 @@ def check_manifest_p3_tags(root: Path, findings: list):
                              f"hsf/{svc} 镜像 tag 非 3.0（实测 {hits or '缺失'}，U-2）"))
 
 
-def main():
-    ap = argparse.ArgumentParser(description="HSF 静态门禁")
-    ap.add_argument("--root", default=str(Path(__file__).resolve().parent.parent),
-                    help="仓库根（默认脚本上级目录）")
-    args = ap.parse_args()
-    root = Path(args.root).resolve()
+def run(root: Path):
+    """对给定仓库根跑完整规则面，返回 (findings, 扫描文件数)。`check` 与 `selftest` 走同一条路径——
+    两条路径各自拼一遍检查函数，就成了「selftest 绿的是另一个门禁」。"""
     findings = []
     n_files = 0
     for p in iter_files(root):
@@ -397,14 +512,27 @@ def main():
     check_p3_new_services(root, findings)
     check_rs_pure_cpu(root, findings)
     check_uplink_transport(root, findings)
+    check_role_scope_single_source(root, findings)
+    check_paging_single_source(root, findings)
     check_manifest_p3_tags(root, findings)
+    if n_files == 0:
+        findings.append(("扫描面为空", "%s:0" % root,
+                         "仓库根下没扫到任何文件（--root 传错？目录不存在？）——扫不到文件时的 violations=0 不是通过"))
+    return findings, n_files
 
-    # R-26 实施路径②/验收口径"门禁输出含 supergraph diff 步骤"：CI 组合校验提示（常驻输出，
-    # 不计违规——提示项，供 CI 流水线与部署工程师按步骤执行）
-    print("INFO | CI 组合校验提示（R-26/ADR-HSF-026）: 子图 SDL 变更 → gw 本地组合 "
-          "(node gw/gateway.js 或 gw 容器) → supergraph SDL 快照 diff 留档")
-    print("INFO |   内网无 rover：以 gw 组合输出为等价物；快照建议落 docs/adr/ 或 docs/23 附录取证；")
-    print("INFO |   R-12 enable_federation_2 门禁项（检查项 7 federation Schema 三查）已并入本清单。")
+
+INFO_LINES = (
+    "INFO | CI 组合校验提示（R-26/ADR-HSF-026）: 子图 SDL 变更 → gw 本地组合 "
+    "(node gw/gateway.js 或 gw 容器) → supergraph SDL 快照 diff 留档",
+    "INFO |   内网无 rover：以 gw 组合输出为等价物；快照建议落 docs/adr/ 或 docs/23 附录取证；",
+    "INFO |   R-12 enable_federation_2 门禁项（检查项 7 federation Schema 三查）已并入本清单。",
+)
+
+
+def check(root: Path) -> int:
+    findings, n_files = run(root)
+    for line in INFO_LINES:
+        print(line)
     for rule, loc, snippet in findings:
         print("VIOLATION | %-24s | %s | %s" % (rule, loc, snippet))
     print("SUMMARY violations=%d files=%d root=%s" % (len(findings), n_files, root))
@@ -413,6 +541,187 @@ def main():
         return 1
     print("✅ STATIC-GATE OK")
     return 0
+
+
+BLIND_RULES = {"扫描面为空"}          # 只在空面夹具里命中，不参与损坏夹具的覆盖断言
+
+
+def advertised_rules() -> set:
+    """规则名从**本文件源码**的 `findings.append(("名字", …))` 字面量读，不维护第二份清单——
+    新增一条规则却没配红证明夹具，selftest 当场变红。口径同 ADR-HSF-038 决策 2 与第十二轮
+    `doc_surface.py` 的 `scripts/*.py` 自动发现：能被漏登记的核对，迟早会漏。"""
+    names = set()
+    for node in ast.walk(ast.parse(Path(__file__).resolve().read_text(encoding="utf-8"))):
+        if not isinstance(node, ast.Call) or getattr(node.func, "attr", "") != "append" or not node.args:
+            continue
+        if getattr(node.func.value, "id", "") != "findings":
+            continue
+        first = node.args[0]
+        if isinstance(first, ast.Tuple) and first.elts and isinstance(first.elts[0], ast.Constant) \
+                and isinstance(first.elts[0].value, str):
+            names.add(first.elts[0].value)
+    return names
+
+
+# 刻意损坏的仓库夹具：每条规则至少有一个文件/目录形态能让它变红。缺哪一面，哪一条就靠人眼兜底——
+# 本轮之前的现状正是如此（`violations=0` 从未被证明"规则会响"，只被证明"这次没响"）。
+FIX = {
+    # 单一来源的正主：必须写得**合规**，才能让"子图自带副本"那条判定真的有对象可比
+    "services/common/hsf_common/scope.py": (
+        'ROLE_PRIORITY = ("admin", "town", "village")\n'
+        'FACILITY_PRIORITY = ("admin", "town", "keeper")\n\n'
+        "def resolve_role(claims):\n    return claims.get(\"role\")\n\n"
+        "def widest_of(roles, table):\n    return min(table[r] for r in roles)\n"),
+    "services/common/hsf_common/paging.py": (
+        "MIN_SIZE = 1\nDEFAULT_MAX_SIZE = 100\n\n"
+        "def clamp_page(page, size, max_size=None):\n"
+        "    return max(1, page), min(max(size, MIN_SIZE), max_size or DEFAULT_MAX_SIZE)\n"),
+    # 一个文件同时踩中六条每文件规则 + 角色副本 + 分页副本（缺 TIMESCALE_DSN/paho/探针三端点为隐性缺失）
+    "services/iot/app/main.py": (
+        "import re\n\n\n"
+        "def _role_of(claims):\n    return claims.get(\"role\")\n\n\n"
+        "def build_page(page, size):\n"
+        "    return \"SELECT id FROM t LIMIT %s OFFSET %s\" % (min(size, 100), page)\n\n\n"
+        "HOSTS = \"tidb-read.infra.svc\"\n"
+        "DDL = \"order VARCHAR(20)\"\n"
+        "CODE_COL = \"code CHAR(12)\"\n"
+        "STUB_TYPE = \"PartyRef\"\n"
+        "REDIS = \"const r = require('ioredis')\"\n\n\n"
+        "def metrics_json():\n    return JSONResponse(generate_latest(REGISTRY))\n"),
+    "services/sim/app/rules.py": 'RULE_DROUGHT = ("soil_moisture", "lt", 30)\n',
+    # federation 三查：缺 types/缺 enable_federation_2 一条，误用非联邦另一条
+    "services/iam/app/schema.py": (
+        "import strawberry\n\nSchema = strawberry.federation.Schema(query=Query)\n"),
+    "services/land/app/schema.py": (
+        "import strawberry\n\n"
+        "Schema = strawberry.federation.Schema(query=Query, types=[Plot, Village], "
+        "enable_federation_2=True)\n"
+        "LEGACY = strawberry.Schema(query=Other)\n"),
+    "web/index.html": '<script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>\n',
+}
+
+
+def call_rc(argv) -> int:
+    """取 main() 的退出码，**含 argparse 抛出的 SystemExit**。
+
+    本轮第一次写这段时漏了它：argparse 的"参数不对"不是 `return 2` 而是 `raise SystemExit(2)`，
+    于是 `selftest` 里那次 `main([... , "check", "DUMMY"])` 直接把整个进程以 2 结束、一行输出都没有——
+    看上去像"参数被正确拒了"，实际是自证流程中途蒸发（假绿的反面：假红也同样是假证据）。
+    退出码必须过这道收口，参数纪律断言才是真断言。
+    """
+    try:
+        return main(argv)
+    except SystemExit as e:                     # argparse 的 error() 走这条路
+        return e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+
+
+def selftest() -> int:
+    bad, cases = [], 0
+
+    want = advertised_rules()
+    cases += 1
+    if not want or len(want) < 15:
+        bad.append("规则名自述失效：从源码只读到 %d 条规则名（写法整体改了？）" % len(want))
+
+    fired = set()
+    with tempfile.TemporaryDirectory(prefix="hsf-staticbox-") as td:
+        box = Path(td)
+        for rel, body in FIX.items():
+            f = box / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(body, encoding="utf-8")
+        findings, n_files = run(box)
+        fired |= {r for r, _l, _s in findings}
+        cases += 1
+        if n_files < len(FIX):
+            bad.append("夹具扫描面失效：写入 %d 个文件只读到 %d 个" % (len(FIX), n_files))
+        cases += 1
+        unreadable = box / "services" / "sim" / "app" / "pkgdir.py"
+        unreadable.mkdir(parents=True, exist_ok=True)
+        probe = []
+        check_file(unreadable, probe)
+        if not any(r == "读文件失败" for r, _l, _s in probe):
+            bad.append("「读文件失败」判定未命中：对目录调用 check_file 实得 %s" % probe)
+        fired |= {r for r, _l, _s in probe}
+
+    cases += 1
+    missing = sorted(want - fired - BLIND_RULES)
+    if missing:
+        bad.append("规则无红证明夹具（新增规则未配自证）：%s" % missing)
+
+    cases += 1
+    with tempfile.TemporaryDirectory(prefix="hsf-staticempty-") as td2:
+        empty_findings, n2 = run(Path(td2))
+        if n2 != 0:
+            bad.append("空面夹具读到 files=%d（临时目录本该是空的）" % n2)
+        if not any(r == "扫描面为空" for r, _l, _s in empty_findings):
+            bad.append("空扫描面未判红：files=0 时 violations=%d——扫不到东西的门禁不得报绿"
+                       % len(empty_findings))
+
+    cases += 1
+    _real, real_files = run(SELF.parent.parent)
+    if real_files < 100:
+        bad.append("真实仓库扫描面异常小：files=%d（SELF 位置变了？）" % real_files)
+
+    for mode in USAGE_MODES:
+        cases += 1
+        lo, hi = ARG_SPEC[mode]
+        if hi != advertised_positional(mode) or lo > hi:
+            bad.append("ARG_SPEC 与用法文案不同源：%s 广告位置参数 %d 个、界=%s"
+                       % (mode, advertised_positional(mode), ARG_SPEC[mode]))
+
+    cases += 1
+    buf = io.StringIO()
+    saved = sys.argv
+    try:
+        sys.argv = [saved[0]]
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc_extra = call_rc([saved[0], "selftest", "DUMMY_VALUE"])
+            rc_pos = call_rc([saved[0], "check", "DUMMY_VALUE"])
+            rc_bogus = call_rc([saved[0], "frobnicate-mode"])
+            rc_noval = call_rc([saved[0], "check", "--root"])
+            rc_badflag = call_rc([saved[0], "check", "--force"])
+    finally:
+        sys.argv = saved
+    for label, rc in (("selftest 多带参数", rc_extra), ("check 带位置参数", rc_pos),
+                      ("未广告模式", rc_bogus), ("--root 缺值", rc_noval),
+                      ("未知旗标", rc_badflag)):
+        cases += 1
+        if rc != 2:
+            bad.append("参数纪律：%s 实跑 exit=%s，应为 2" % (label, rc))
+
+    for line in bad:
+        print("  " + line)
+    print("STATIC-GATE-SELFTEST %s cases=%d rules=%d fired=%d violations=%d"
+          % ("FAIL" if bad else "PASS", cases, len(want), len(fired & want), len(bad)))
+    return 1 if bad else 0
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv if argv is None else argv)
+    # 旗标不是模式：`static_gate.py --root X` 是历史调用形状，仍按默认 check 处理
+    head = argv[1] if len(argv) > 1 else "check"
+    if head in ("-h", "--help"):
+        print(USAGE)
+        return 0
+    mode = head if not head.startswith("-") else "check"
+    if mode not in USAGE_MODES:
+        print(USAGE + "  ← 未广告的模式名：%s" % head, file=sys.stderr)
+        return 2
+    rest = argv[2:] if not head.startswith("-") else argv[1:]
+    if mode == "selftest":
+        # selftest 没有旗标面，多给的位置参数只会被静默忽略——所以在这里当场拒（ADR-HSF-042/045）。
+        if arity_error(mode, len(rest)):
+            print(USAGE + "  ← `%s` 的位置参数个数与广告不符（被忽略的参数就是假绿通道）" % mode,
+                  file=sys.stderr)
+            return 2
+        return selftest()
+    # check 的参数面交给 argparse：未知旗标、缺值、多余位置参数本来就各判 exit=2，
+    # 再造一个小解析器只会多出一处需要维护的口径。
+    ap = argparse.ArgumentParser(prog="static_gate.py check")
+    ap.add_argument("--root", default=str(SELF.parent.parent), help="仓库根（默认脚本上级目录）")
+    args = ap.parse_args(rest)
+    return check(Path(args.root).resolve())
 
 
 if __name__ == "__main__":

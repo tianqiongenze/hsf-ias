@@ -4,6 +4,8 @@ import enum
 import strawberry
 
 from hsf_common.crypto import mask_phone, sm4_decrypt
+from hsf_common.paging import clamp_page
+from hsf_common.scope import FACILITY_PRIORITY, resolve_role
 from hsf_common.web import Exception429, require_user
 
 from . import repo
@@ -91,7 +93,7 @@ class Facility:
 
     @strawberry.field
     def workorders(self, page: int = 1, size: int = 20) -> "WorkorderPage":
-        size = min(size, 50)  # 嵌套列表上限（05 号 §2.2）
+        page, size = clamp_page(page, size, 50)  # 嵌套列表上限（05 号 §2.2，ADR-HSF-036）
         d = repo.workorders_of_facility(self.code, page, size)
         return WorkorderPage(total=d["total"], page=page, size=size,
                              items=[_wo_type(r) for r in d["rows"]])
@@ -198,24 +200,25 @@ class RegisterFacilityInput:
 
 def _scope(ctx, kind: str) -> tuple[str, tuple]:
     """返回 (where 片段, args)。admin 全县 / town 乡内村集 / village 本村 /
-    keeper 所辖（工单=assignee=me；设施=其工单关联设施）/ coop 上报维度。"""
-    roles = set(ctx.get("user_roles") or [])
+    keeper 所辖（工单=assignee=me；设施=其工单关联设施）/ coop 上报维度。
+    角色解析走 hsf_common.scope（ADR-HSF-035）；本域的 keeper/coop 口径映射留在子图内。"""
+    role = resolve_role(ctx, FACILITY_PRIORITY)
     uid = ctx.get("user_id") or 0
-    if "admin" in roles:
+    if role == "admin":
         return "1=1", ()
     p = repo.party_org(uid)
-    if "town" in roles:
+    if role == "town":
         if p:
             return "village_code LIKE %s", (p["org_code"][:9] + "%",)
-    elif "village" in roles:
+    elif role == "village":
         if p:
             return "village_code = %s", (p["org_code"],)
-    elif "keeper" in roles:
+    elif role == "keeper":
         if kind == "workorder":
             return "assignee_id = %s", (uid,)
         return ("code IN (SELECT facility_code FROM hsf_biz.facility_workorder "
                 "WHERE assignee_id=%s)", (uid,))
-    elif "coop" in roles:
+    elif role == "coop":
         if kind == "workorder":
             return "reporter_id = %s", (uid,)
         return ("parcel_code IN (SELECT code FROM hsf_md.land_parcel WHERE holder_id=%s)",
@@ -263,7 +266,7 @@ class Query:
                    page: int = 1, size: int = 20) -> FacilityPage:
         require_user(info)  # 登录（05 号 §6.3）
         ctx = info.context
-        size = min(size, 100)  # 顶层列表上限
+        page, size = clamp_page(page, size)  # 顶层列表上下界（05 号 §2.2）
         d = repo.facilities(type.value if type else None, village_code,
                             status.value if status else None,
                             _scope(ctx, "facility"), page, size)
@@ -275,7 +278,7 @@ class Query:
                    village_code: str | None = None, facility_code: str | None = None,
                    page: int = 1, size: int = 20) -> WorkorderPage:
         ctx = require_user(info)
-        size = min(size, 100)
+        page, size = clamp_page(page, size)
         d = repo.workorders(state.value if state else None, village_code, facility_code,
                             _scope(ctx, "workorder"), page, size)
         return WorkorderPage(total=d["total"], page=page, size=size,

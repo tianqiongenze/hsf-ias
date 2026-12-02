@@ -1,0 +1,67 @@
+# HSF 流水线描述符（provider-neutral 模板）
+#
+# 关闭 docs/06 §12.3 记录的差距："尚未发现 HSF CI workflow/runner 配置"。
+# 本文件 **不绑定任何托管 CI 平台**：runner、镜像构建机、产物存储、审批人由平台 owner 决定。
+# 每个 stage 的 command 都是仓库内可独立执行的脚本，本地执行结果与流水线一致。
+#
+# 强制口径（CONVENTIONS §4 / docs/25 §14）：
+#   - SKIP/WARN 不等于 PASS：需要外部输入或 owner 决策的门禁必须显式留在证据里。
+#   - 任何"部署/压测/上线"类 stage 只能在批准的实施窗口内运行，流水线默认不触发。
+#   - STRICT=1 仅用于发布窗口（把 SKIP 变成阻塞），日常回归不设 STRICT。
+
+pipeline: hsf-ias
+version: 1
+defaultProfile: regression        # 不含部署/压测，无集群副作用
+
+stages:
+  - name: static
+    command: bash scripts/ci.sh static
+    artifacts: []
+    gate: "static_gate.py violations=0；doc_surface.py selftest + check 双 PASS（文档写过的每条命令必须在工具命令面内、工具已发布的每个模式必须有一条可复制调用，ADR-HSF-038 决策 11）；bash -n / node --check 通过"
+
+  - name: unit
+    command: bash scripts/ci.sh unit
+    runbook: "Python 依赖须在隔离环境中按 requirements-base.txt + services/*/requirements.txt 预装"
+    gate: "10 个服务 pytest 0 failed / 0 skipped（跳过即视为门禁未覆盖）"
+
+  - name: contract
+    command: bash scripts/ci.sh contract
+    gate: "docs/05 已发布 SDL ↔ 4 个子图实际打印 schema drift=0（卷首冻结声明 A-05-3 / ADR-HSF-037）；rest_contract_check.py selftest + check 双 PASS——文档写过的每条 METHOD /path 必须命中真实路由、每条已注册路由必须被文档写过、延迟台账不得凭空造或过期（ADR-HSF-039 / docs/28 G-17 REST 半边）；mqtt_topic_check.py selftest + check 双 PASS——主题模板/文档形串/broker 授权块三方对齐，已声明 closed 的命名空间出现开放 ACL 行即红（ADR-HSF-041 / docs/28 G-17 MQTT 半边、AB-28）；三个离线门禁的参数个数与广告形状不符即 exit=2（ADR-HSF-042 / AB-29）"
+
+  - name: partner-conformance
+    command: bash scripts/ci.sh partner
+    artifacts:
+      - logs/conformance/*-selftest.json
+      - logs/conformance/*-clitest.json
+      - logs/conformance/*-verify.json
+    gate: "契约指纹与已提交基线一致；ERROR_CODES 全部可达且有可执行证据；已登记限制仍被探针确认；广告过的每个命令模式都经 main() 实跑且退出码/输出形状一致（ADR-HSF-038 决策 10）；samples 生成的语料逐条判定与 expected 一致（check 路径本身被执行，ADR-HSF-038 决策 9）"
+
+  - name: supply-chain
+    command: bash scripts/ci.sh supply
+    artifacts:
+      - logs/supply-chain/*-sbom.json
+      - logs/supply-chain/*-sast.json
+      - logs/supply-chain/*-sca.json
+      - logs/supply-chain/*-image.json
+      - logs/supply-chain/*-sign.json
+      - logs/supply-chain/*-selftest.json
+    gate: "selftest PASS（规则可命中）；sast 无未分诊 high；sbom 0 unpinned"
+
+releaseProfile:
+  # 仅在发布窗口追加执行；由 owner 触发，不属于默认回归
+  - name: image-build
+    command: bash scripts/build.sh
+    note: "推送到 10.167.2.175:30500/hsf/<svc>:<tag>；镜像不可变 tag"
+  - name: image-scan
+    command: "STRICT=1 python scripts/supply_chain.py image"
+    gate: "trivy/grype 由发布机提供；无工具即阻塞（禁止 SKIP 放行）"
+  - name: sign
+    command: "STRICT=1 python scripts/supply_chain.py sign"
+    gate: "cosign/gpg 由 owner 提供密钥；产出 provenance 后才可放行"
+  - name: deploy
+    command: bash scripts/deploy.sh
+    window: "需批准的实施窗口 + ResourceQuota 余量核对（QUOTA-1 教训）"
+
+notCoveredByThisPipeline:
+  - "R-19 真实设备接入、R-23 browse p95、R-28 保留策略、R-29 气象源、R-30 遥感源、≥5000 行/s 写入"
+  - "以上门禁需要外部输入或现场窗口，流水线不得以绿色状态替代（docs/25 §15）"

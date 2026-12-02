@@ -18,9 +18,10 @@ WEB = os.environ.get("WEB", "http://web-svc.hsf-prod.svc.cluster.local:80/")
 SIM = os.environ.get("SIM", "http://sim-svc.hsf-prod.svc.cluster.local:8095")
 IOT = os.environ.get("IOT", "http://iot-svc.hsf-prod.svc.cluster.local:8097")   # 二期：设备/建议/通知直连口径
 RL = os.environ.get("RL", "http://ratelimit-svc.hsf-prod.svc.cluster.local:8096")  # 二期：全局限流（跨视角断言）
-# 种子账号（hsf/docs/04 §9.1：口令统一 hsf@2026）
+# 种子账号（hsf/docs/04 §9.1：口令统一 hsf@2026；R-33 处置：口令从环境注入，仓库不再写死
+# ——E2E_PASSWD 缺省为演示基线 hsf@2026 仅供本地教学环境，生产环境必须显式覆盖并轮换）
 ADMIN, TOWN, VILLAGE, KEEPER = "13800000601", "13800000602", "13800000604", "13800000608"
-PASSWD = "hsf@2026"
+PASSWD = os.environ.get("E2E_PASSWD", "hsf@2026")
 VILLAGE_CODE = "53060010101"       # 清溪村
 PARCEL, FACILITY = "L5306000001", "F5306000001"
 RATE_CAP = int(os.environ.get("RATE_CAP", "1200"))   # 二期固定窗口 1200/min/key（docs/07 §9-③ 偏离声明）
@@ -611,6 +612,8 @@ def main():
                 time.sleep(60 - sec + 1)
 
             def _one(_i):
+                # 被测目标本身：GW 是集群内网关常量（文件头 GW= env 缺省），E2E 的请求对象
+                # 就是它——urlopen 打的是被测服务，不存在"伪造目标"面。
                 req = urllib.request.Request(
                     GW, data=json.dumps({"query": "{ __typename }"}).encode(),
                     headers={"Content-Type": "application/json", "Authorization": "Bearer " + atok})

@@ -17,6 +17,7 @@ from fastapi import Depends, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from hsf_common.web import create_app, decode_token
+from hsf_common.paging import clamp_page
 
 from . import mqtt_pub, repo
 
@@ -70,8 +71,8 @@ def require_login(authorization: str = Header(default="")) -> dict:
 
 
 def _page(page: int, size: int) -> tuple[int, int]:
-    """分页规约（05 号 §2.2）：page≥1，顶层 size≤100。"""
-    return max(page, 1), min(max(size, 1), 100)
+    """分页规约（05 号 §2.2）——单一来源见 hsf_common.paging（ADR-HSF-036）。"""
+    return clamp_page(page, size)
 
 
 def _startup():
@@ -79,14 +80,25 @@ def _startup():
     repo.init_db()
     repo.seed_if_empty()  # 48 台设备（幂等双守卫；alert_rule/种子告警已移交 iot）
     if SIM_ASYNC_ON:
-        from . import jobs
-        pool = jobs.PublisherPool(repo.heartbeat_readings, MQTT_HOST, MQTT_PORT,
+        from . import clock_lease, jobs
+        clock_lease.init_db()   # 跨副本时钟租约表（D-09，幂等）
+
+        def _leased_heartbeat():
+            base = clock_lease.lease_base(1)
+            if base is None:
+                # Never publish process-local timestamps when multiple replicas are active.
+                print("[sim] 心跳跳过：跨副本时钟租约不可用", flush=True)
+                return []
+            return repo.heartbeat_readings(base=base)
+
+        pool = jobs.PublisherPool(_leased_heartbeat, MQTT_HOST, MQTT_PORT,
                                   MQTT_USER, MQTT_PASS, size=PUB_CLIENTS)
         pool.start()
         publisher = pool
         jobs_mgr = jobs.JobManager(pool, repo.generate_readings,
                                    queue_max=int(os.environ.get("SIM_JOB_QUEUE_MAX", "8")),
-                                   workers=max(1, int(os.environ.get("SIM_JOB_WORKERS", "4"))))
+                                   workers=max(1, int(os.environ.get("SIM_JOB_WORKERS", "4"))),
+                                   leaser=clock_lease.lease_base)
         jobs_mgr.start()
         print(f"[sim] v1.1 异步发布：池连接={PUB_CLIENTS}，steps>{SYNC_MAX_STEPS} 走 202 任务",
               flush=True)
@@ -123,7 +135,14 @@ def sim_tick(steps: int = 1, user: dict = Depends(require_login)):
         return JSONResponse(status_code=202, content={
             "jobId": jid, "steps": n, "mode": "async", "state": "QUEUED",
             "mqtt_connected": bool(publisher.is_connected()) if publisher else False})
-    readings = repo.generate_readings(n)
+    base = None
+    if jobs_mgr is not None:
+        from . import clock_lease
+        base = clock_lease.lease_base(n)
+        if base is None:
+            raise _http_err(503, "CLOCK_LEASE_UNAVAILABLE",
+                            "跨副本时钟租约不可用，已停止发布以避免 recorded_at 冲突")
+    readings = repo.generate_readings(n, base=base)
     published = publisher.publish_readings(readings) if publisher else 0
     return {"published": int(published), "steps": len(readings),
             "mqtt_connected": bool(publisher.is_connected()) if publisher else False}
