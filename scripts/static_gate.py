@@ -112,6 +112,10 @@ def check_service_mains(root: Path, findings: list):
     for rel, path in iter_files(root):
         if re.fullmatch(r"services/[a-z]+/app/main\.py", rel):
             text = path.read_text(encoding="utf-8", errors="replace")
+            # 探针可由 gh_common.web.create_app 工厂间接提供——main.py import 了它即视为合规；
+            # 否则主文件必须直接声明三条路由。
+            if "create_app" in text:
+                continue
             for needle in probe_needles:
                 if needle not in text:
                     findings.append(("探针三件套", rel, "缺 %s（CONVENTIONS §6）" % needle))

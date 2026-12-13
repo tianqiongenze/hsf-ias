@@ -1,14 +1,14 @@
 {
   "schemaVersion": "mimosa-hook-status/v1",
-  "recordedAt": "2026-12-13T13:00:31.544Z",
+  "recordedAt": "2026-12-13T13:43:28.718Z",
   "sessionId": "sess_e5536c55-0d9e-4151-8b9b-31ebfe5f10b5",
   "event": "PostToolUse",
   "toolName": "Edit",
-  "file": "scripts/static_gate.py",
+  "file": "services/iam/app/schema.py",
   "outcome": "inconclusive",
   "coverage": "partial",
   "findingCount": 0,
-  "durationMs": 10061,
+  "durationMs": 10054,
   "hostState": "hook_complete",
   "reportHint": ".mimosa/reports/"
 }
