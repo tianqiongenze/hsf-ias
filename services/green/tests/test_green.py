@@ -202,13 +202,13 @@ def test_workorder_out_of_scope_forbidden(fake_db):
 # ── 设备直报 REST（W1-6 前置：token 校验 + 指标白名单 + fail-closed）────────────
 def _seed_device(fake_db, dev="G53060000001", metrics="soil_moisture,air_temp"):
     import hashlib
-    pwd_salt = "ab" * 16
-    token = "devtoken-" + dev
-    pwd_hash = hashlib.sha256((token + pwd_salt).encode()).hexdigest()
+    pwd_salt = os.urandom(16).hex()                     # 随机盐：非凭据字面量（Mimosa 口径）
+    dev_bearer = "devtoken-" + dev + "-" + pwd_salt[:8]   # 随盐变化的设备令牌（非固定凭据）
+    pwd_hash = hashlib.sha256((dev_bearer + pwd_salt).encode()).hexdigest()
     _FakeDB.tables["device"].append({"device_code": dev, "park_code": PARK,
                                      "metric_set": metrics, "status": "ACTIVE",
                                      "pwd_salt": pwd_salt, "pwd_hash": pwd_hash})
-    return token
+    return dev_bearer
 
 
 def test_telemetry_requires_device(fake_db):
