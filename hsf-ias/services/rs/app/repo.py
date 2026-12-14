@@ -167,6 +167,16 @@ def prev_mean(parcel_code: str, before_created: str) -> float | None:
     return float(row["ndvi_mean"]) if row else None
 
 
+def ndvi_series(parcel_code: str, limit: int = 8) -> list[float]:
+    """地块 NDVI 时序（升序，最近 limit 景）——遥感灾害规则（disaster.py）时序输入（HSF-a）。"""
+    rows = db.query("SELECT v.ndvi_mean FROM hsf_biz.rs_vigor v "
+                    "JOIN hsf_biz.rs_scene s ON s.scene_code=v.scene_code "
+                    "WHERE v.parcel_code=%s ORDER BY s.acquired_at ASC "
+                    "LIMIT %s", (parcel_code, max(2, min(limit, 32))))
+    series = [float(r["ndvi_mean"]) for r in rows]
+    return series[-limit:] if len(series) > limit else series
+
+
 def alerts_list(rule_code: str, page: int, size: int, role: str | None) -> dict:
     page, size = clamp_page(page, size)  # 修复前 REST 侧完全不钳制（05 号 §2.2，ADR-HSF-036）
     where, args = "WHERE a.rule_code=%s", [rule_code]

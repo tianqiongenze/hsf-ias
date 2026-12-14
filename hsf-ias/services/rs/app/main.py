@@ -16,7 +16,7 @@ from fastapi import Depends, Header, HTTPException
 from hsf_common import db
 from hsf_common.web import create_app, decode_token
 
-from . import ingest, ndvi, repo, sample
+from . import disaster, ingest, ndvi, repo, sample
 
 JWT_SECRET = os.environ.get("JWT_SECRET", "")
 
@@ -97,8 +97,23 @@ def process_scene(scene_code: str, user: dict = Depends(require_login)):
     repo.save_vigor(scene_code, result["vigors"])
     repo.mark_scene(scene_code, "PROCESSED")
     alerts = repo.ndvi_fall_alerts(result["vigors"], scene_code, scene["acquired_at"])
+    # 遥感灾害扫描（HSF-a）：每地块 NDVI 时序 → disaster 复合规则（骤降/连续旱情/恢复反转）；
+    # 事件落 domain_event（outbox 留痕）——落告警行仍只走 NDVIFALL 冻结路径，灾害事件先观测期运行
+    disaster_events = []
+    for v in result["vigors"]:
+        try:
+            series = repo.ndvi_series(v["parcel_code"])
+            for ev in disaster.disaster_events(series):
+                disaster_events.append({"parcel": v["parcel_code"], **ev})
+        except Exception as e:                            # noqa: BLE001 —— 扫描失败不阻断解译主链
+            repo.record_event("rs.disaster.scan_error",
+                              {"parcel": v["parcel_code"], "error": str(e)[:120]})
+    if disaster_events:
+        repo.record_event("rs.disaster.events",
+                          {"scene": scene_code, "events": disaster_events[:50]})
     return {"sceneCode": scene_code, "state": "PROCESSED", "dedup": False,
             "parcels": len(result["vigors"]), "alerts": alerts,
+            "disasterEvents": len(disaster_events),
             "items": result["vigors"][:20]}
 
 
@@ -160,7 +175,7 @@ try:
     @strawberry.type
     class Query:
         @strawberry.field
-        def rs_vigor(self, info, scene_code: str) -> list[RsVigor]:
+        def rs_vigor(self, info: strawberry.Info, scene_code: str) -> list[RsVigor]:
             require_user(info)                      # 登录态（docs/08 §2.4；AB-41 前恒匿名可达）
             rows = repo.vigor_by_scene(scene_code)
             return [RsVigor(**{k: (float(v) if isinstance(v, (int, float)) else v)
@@ -168,7 +183,7 @@ try:
                     for r in rows]
 
         @strawberry.field
-        def rs_vigor_latest(self, info, parcel_code: str) -> RsVigor | None:
+        def rs_vigor_latest(self, info: strawberry.Info, parcel_code: str) -> RsVigor | None:
             require_user(info)                      # 同上
             r = repo.vigor_latest(parcel_code)
             if r is None:
