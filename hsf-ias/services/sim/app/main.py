@@ -18,6 +18,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from hsf_common.web import create_app, decode_token
 from hsf_common.paging import clamp_page
+from hsf_common import alert_scope
+from hsf_common import scope
 
 from . import mqtt_pub, repo
 
@@ -73,6 +75,17 @@ def require_login(authorization: str = Header(default="")) -> dict:
 def _page(page: int, size: int) -> tuple[int, int]:
     """分页规约（05 号 §2.2）——单一来源见 hsf_common.paging（ADR-HSF-036）。"""
     return clamp_page(page, size)
+
+
+def _alert_scope(user: dict) -> tuple[str, list]:
+    """告警查询的主体范围谓词（05 号 §2.4 告警行；角色解析在 hsf_common.scope、谓词与查表在
+    hsf_common.alert_scope——与 iot REST 共用同一份，ADR-HSF-047）。
+
+    角色恒取自 JWT roles，入参 villageCode 只能与之取交集。无已知角色/查不到组织/所辖村集为空
+    一律得到 `1=0` 片段——查询面空集，绝不退回「不过滤」（docs/28 AB-35：此前这四条告警读路由
+    只校验登录，任意村账号不传村码即可读全县告警与统计）。
+    """
+    return alert_scope.scope_where(scope.jwt_role(user), user["user_id"])
 
 
 def _startup():
@@ -178,12 +191,15 @@ def sim_latest(villageCode: str | None = None, user: dict = Depends(require_logi
 
 
 # ── 端点 4：GET /sim/alerts（FR-504，一期冻结契约保留为只读；写入方=iot）───────────
+# 范围：05 §2.4 告警行（admin 全县 / town 乡内村集 / village 本村 / keeper 所辖设施所在村集 /
+# coop 关联地块所在村集）。端点 4、端点 5 与下面两条兼容别名读的是同一张 alert_record，
+# 四条路由必须带同一个范围谓词——只收端点 4 等于没收（AB-35）。
 
 @app.get("/sim/alerts")
 def sim_alerts(state: str | None = None, villageCode: str | None = None,
                page: int = 1, size: int = 20, user: dict = Depends(require_login)):
     page, size = _page(page, size)
-    return repo.alerts_list(state, villageCode, page, size)
+    return repo.alerts_list(state, villageCode, page, size, _alert_scope(user))
 
 
 # ── 端点 5：GET /sim/alerts/statistics（FR-505）───────────────────────────────────
@@ -192,26 +208,27 @@ def sim_alerts(state: str | None = None, villageCode: str | None = None,
 def sim_alerts_statistics(dim: str = "state", villageCode: str | None = None,
                           user: dict = Depends(require_login)):
     try:
-        return repo.statistics(dim, villageCode)
+        return repo.statistics(dim, villageCode, _alert_scope(user))
     except ValueError as e:
         raise _http_err(400, "VALIDATION", str(e))
 
 
 # ── 兼容别名（workflow 任务口径 GET /alerts、/alerts/statistics、/sensor/latest；
 #    正式契约 = 05 号 §7.1 冻结端点，本组别名仅为任务文本对齐）───────────────────────
+# 别名与正式端点同数据同范围：别名的权限口径不得比正式端点宽。
 
 @app.get("/alerts")
 def alerts_alias(state: str | None = None, villageCode: str | None = None,
                  page: int = 1, size: int = 20, user: dict = Depends(require_login)):
     page, size = _page(page, size)
-    return repo.alerts_list(state, villageCode, page, size)
+    return repo.alerts_list(state, villageCode, page, size, _alert_scope(user))
 
 
 @app.get("/alerts/statistics")
 def alerts_statistics_alias(dim: str = "state", villageCode: str | None = None,
                             user: dict = Depends(require_login)):
     try:
-        return repo.statistics(dim, villageCode)
+        return repo.statistics(dim, villageCode, _alert_scope(user))
     except ValueError as e:
         raise _http_err(400, "VALIDATION", str(e))
 

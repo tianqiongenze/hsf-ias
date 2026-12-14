@@ -1,26 +1,15 @@
 """R-29 ET0 模块单测：FAO-56 PM 数值校验（FAO-56 手册例 18 参考值）、stub 确定性、
-M_net 语义（max 不叠加/不亏水为 0/off 模式等价 v1.0）、来源分级与新鲜度门禁（原则 5）。"""
+M_net 语义（max 不叠加/不亏水为 0/off 模式等价 v1.0）、来源分级与新鲜度门禁（原则 5）。
+http 模式的出站取数在测试里换成假实现（守卫本身由 services/common/tests/test_outbound.py 承重）；
+末尾另有一条用真实守卫证明：主机指向环回地址时 et0 fail-closed 且不回退合成气象。"""
 import ast
 import datetime as dt
-import json
 import pathlib
+import urllib.parse
 
 import pytest
 
 from app import decision, et0
-
-
-class _Response:
-    body = b'{"t_max":24,"t_min":12,"rh_mean":65,"u2":1.8,"rs":18.0,"doy":182}'
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return False
-
-    def read(self):
-        return self.body
 
 
 def _payload(**over):
@@ -31,7 +20,7 @@ def _payload(**over):
             body.pop(key, None)
         else:
             body[key] = value
-    return type("_Resp", (_Response,), {"body": json.dumps(body).encode("utf-8")})()
+    return body
 
 
 def _ok_response():
@@ -48,8 +37,8 @@ def _http_mode(monkeypatch):
 
 
 def _fake_payload(monkeypatch, over):
-    monkeypatch.setattr(et0.urllib.request, "urlopen",
-                        lambda request, timeout: _payload(**over))
+    monkeypatch.setattr(et0.outbound, "get_json",
+                        lambda url, headers, timeout: _payload(**over))
 
 
 def test_pm_fao56_reference_value():
@@ -117,27 +106,61 @@ def test_advice_et0_accepts_real_source(monkeypatch):
     monkeypatch.setenv("WEATHER_LAT", "25.04")
     monkeypatch.setenv("WEATHER_LON", "101.54")
     et0._WEATHER_CACHE.clear()
-    monkeypatch.setattr(et0.urllib.request, "urlopen",
-                        lambda request, timeout: _ok_response())
+    monkeypatch.setattr(et0.outbound, "get_json",
+                        lambda url, headers, timeout: _ok_response())
     assert et0.advice_et0_mm() > 0
 
 
 def test_http_weather_adapter_uses_https_and_canonical_payload(monkeypatch):
     calls = []
-    monkeypatch.setenv("WEATHER_URL", "https://weather.example.test/daily")
+    monkeypatch.setenv("WEATHER_URL", "https://weather.example.test/daily?k=1")
     monkeypatch.setenv("WEATHER_TOKEN", "test-token")
     monkeypatch.setenv("WEATHER_LAT", "25.04")
     monkeypatch.setenv("WEATHER_LON", "101.54")
     monkeypatch.setenv("WEATHER_MODE", "http")
     et0._WEATHER_CACHE.clear()
-    monkeypatch.setattr(et0.urllib.request, "urlopen",
-                        lambda request, timeout: (calls.append((request, timeout)) or _payload()))
+    monkeypatch.setattr(et0.outbound, "get_json",
+                        lambda url, headers, timeout: (calls.append((url, headers, timeout))
+                                                       or _payload()))
     rec = et0.daily_et0()
     assert rec["et0_mm"] > 0 and len(calls) == 1
     assert rec["data_class"] == "REAL" and rec["source"] == "http"
-    assert calls[0][0].get_header("Authorization") == "Bearer test-token"
-    assert calls[0][1] == 5.0
+    url, headers, timeout = calls[0]
+    assert url.startswith("https://weather.example.test/daily?k=1&")     # 已有查询串用 & 续接
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+    assert query["lat"] == ["25.04"] and query["lon"] == ["101.54"]
+    assert query["date"] == [dt.date.today().isoformat()]
+    assert headers == {"Authorization": "Bearer test-token"}
+    assert timeout == 5.0
     assert et0.daily_et0()["et0_mm"] == rec["et0_mm"] and len(calls) == 1  # bounded local cache
+
+
+def test_http_weather_refuses_loopback_host_without_touching_network(monkeypatch):
+    """真实守卫在 et0 调用路径上生效：WEATHER_URL 指向环回地址 → 出站前即拒，fail-closed，
+    既不发出请求也不回退合成气象（ADR-HSF-047，docs/28 G-02 代码半边）。"""
+    monkeypatch.setenv("WEATHER_MODE", "http")
+    monkeypatch.setenv("WEATHER_URL", "https://127.0.0.1/daily")
+    monkeypatch.setenv("WEATHER_LAT", "25.04")
+    monkeypatch.setenv("WEATHER_LON", "101.54")
+    et0._WEATHER_CACHE.clear()
+    with pytest.raises(RuntimeError, match="approved weather source request/contract failed"):
+        et0.daily_et0()
+    with pytest.raises(RuntimeError):
+        et0.daily_et0()               # 缓存里没有上一次失败的残留
+
+
+def test_http_weather_guard_rejection_is_not_cached(monkeypatch):
+    monkeypatch.setenv("WEATHER_MODE", "http")
+    monkeypatch.setenv("WEATHER_URL", "https://weather.example.test/daily")
+    monkeypatch.setenv("WEATHER_LAT", "25.04")
+    monkeypatch.setenv("WEATHER_LON", "101.54")
+    et0._WEATHER_CACHE.clear()
+    monkeypatch.setattr(et0.outbound, "get_json",
+                        lambda url, headers, timeout: (_ for _ in ()).throw(
+                            et0.outbound.OutboundError("outbound response status 302")))
+    with pytest.raises(RuntimeError, match="failed"):
+        et0.daily_et0()
+    assert et0._WEATHER_CACHE == {}  # 被拒的响应不进本地缓存
 
 
 def test_http_weather_refuses_http_url(monkeypatch):

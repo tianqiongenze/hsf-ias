@@ -145,6 +145,8 @@ try:
     import strawberry
     from strawberry.fastapi import GraphQLRouter
 
+    from hsf_common.web import gql_context, require_user, Exception429
+
     @strawberry.type
     class RsVigor:
         scene_code: str
@@ -158,14 +160,16 @@ try:
     @strawberry.type
     class Query:
         @strawberry.field
-        def rs_vigor(self, scene_code: str) -> list[RsVigor]:
+        def rs_vigor(self, info, scene_code: str) -> list[RsVigor]:
+            require_user(info)                      # 登录态（docs/08 §2.4；AB-41 前恒匿名可达）
             rows = repo.vigor_by_scene(scene_code)
             return [RsVigor(**{k: (float(v) if isinstance(v, (int, float)) else v)
                                for k, v in r.items() if k in RsVigor.__annotations__})
                     for r in rows]
 
         @strawberry.field
-        def rs_vigor_latest(self, parcel_code: str) -> RsVigor | None:
+        def rs_vigor_latest(self, info, parcel_code: str) -> RsVigor | None:
+            require_user(info)                      # 同上
             r = repo.vigor_latest(parcel_code)
             if r is None:
                 return None
@@ -183,6 +187,11 @@ try:
         schema = strawberry.federation.Schema(query=Query, types=[RsVigor], enable_federation_2=True)
     except TypeError:  # pragma: no cover —— strawberry-graphql≥0.26：参数移除，F2 默认启用
         schema = strawberry.federation.Schema(query=Query, types=[RsVigor])
-    app.include_router(GraphQLRouter(schema), prefix="/graphql")
+    from hsf_common.web import gql_context
+    # AB-41（第二十轮独立复核发现）：GraphQLRouter 必须挂 context_getter——四个 sibling 子图
+    # （iam/land/project/facility）都挂了，rs 漏挂导致 ctx 恒为空、resolver 即便想鉴权也无从谈起；
+    # 网关对未登录请求不拦截 GraphQL，实测匿名可查两顶层字段。resolver 侧 require_user 同步补上
+    # （长势/预警按 docs/08 §2.4 是"登录态"），三方（REST/GraphQL/文档）口径对齐。
+    app.include_router(GraphQLRouter(schema, context_getter=gql_context), prefix="/graphql")
 except Exception as e:                                    # pragma: no cover
     print(f"[rs] GraphQL 子图初始化失败（服务仍可用 REST）：{e}", flush=True)

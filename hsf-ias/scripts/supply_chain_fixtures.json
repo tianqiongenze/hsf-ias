@@ -7,7 +7,10 @@
     {"line": "_SM4_KEY_ENV = \"SM4_FIELD_KEY\"", "expect": false, "_why": "env 变量名不是凭据（假阳性守卫）"},
     {"line": "DEFAULT_PASSWORD = \"hsf@2026\"", "expect": true},
     {"line": "PEM = \"-----BEGIN PRIVATE KEY-----\"", "expect": true},
-    {"line": "hdr = \"Bearer abcdefghijklmnopqrstuvwxyz0\"", "expect": true}
+    {"line": "hdr = \"Bearer abcdefghijklmnopqrstuvwxyz0\"", "expect": true},
+    {"line": "login(phone: \"13800000604\", password: \"hsf@2026\")", "expect": true, "_why": "第二十轮（AB-40）：性能脚本把演示口令写进 GraphQL 查询串——赋值语句形规则抓不到，键名行内形必须抓到"},
+    {"line": "PASS=\"${ADMIN_PASS:-hsf@2026}\"", "expect": false, "_why": "缺省取 env、把 env 传给子命令不是硬编码（假阳性守卫）"},
+    {"line": "const r = http.post(GW, JSON.stringify({ query: `mutation { login(phone: \"${phone}\", password: \"hsf@2026\") { token } }` }))", "expect": true, "_why": "模板串里的口令同样是入库字面量"}
   ],
   "forbidden-dep": [
     {"line": "const Redis = require('ioredis')", "expect": true},

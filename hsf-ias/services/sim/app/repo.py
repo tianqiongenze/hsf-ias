@@ -11,6 +11,7 @@ import datetime as dt
 
 from hsf_common import db
 from hsf_common.cache import cached
+from hsf_common.crypto import sm3
 
 from . import mqtt_pub, rules
 
@@ -183,13 +184,20 @@ def _load_latest(village_code: str | None) -> list[dict]:
             for r in rows]
 
 
-def alerts_list(state: str | None, village_code: str | None, page: int, size: int) -> dict:
-    """告警分页（一期冻结契约保留为只读查询；写入方二期为 iot 回差状态机）。"""
+def alerts_list(state: str | None, village_code: str | None, page: int, size: int,
+                scope: tuple[str, list]) -> dict:
+    """告警分页（一期冻结契约保留为只读查询；写入方二期为 iot 回差状态机）。
+
+    `scope` 必填：主体范围谓词 (fragment, args)，由端点从 JWT 解出（hsf_common.scope，
+    05 §2.4 告警行）。不给缺省值是刻意的——它带 `=None` 缺省的那天，就是 docs/28 AB-35
+    （任意登录角色读全县告警）回来的那天。
+    """
     where, args = "WHERE 1=1", []
     if state:
         where += " AND state=%s"; args.append(state)
     if village_code:
         where += " AND village_code=%s"; args.append(village_code)
+    where, args = _intersect(where, args, scope)
     args = tuple(args)
     total = int(db.query(f"SELECT COUNT(*) c FROM hsf_biz.alert_record {where}", args, one=True)["c"])
     rows = db.query(f"SELECT * FROM hsf_biz.alert_record {where} ORDER BY id DESC LIMIT %s OFFSET %s",
@@ -204,22 +212,48 @@ def alerts_list(state: str | None, village_code: str | None, page: int, size: in
     return {"total": total, "page": max(page, 1), "size": size, "items": items}
 
 
+def _intersect(where: str, args: list, scope: tuple[str, list]) -> tuple[str, list]:
+    """主体范围谓词并入查询条件。它与入参村码是**交集**：越权查询返回空集，而不是被入参放宽
+    （05 §2.4 越权行：查询→空集）。片段为空串（admin）时不追加任何条件。"""
+    frag, fargs = scope
+    if frag:
+        where += f" AND {frag}"
+        args.extend(fargs)
+    return where, args
+
+
+def _scope_tag(scope: tuple[str, list]) -> str:
+    """键 7 `{scope}` 段里的主体范围前缀：admin（无过滤片段）为空串，键与一期逐字相同；
+    其余主体取「谓词+参数」的 SM3 前 16 位加冒号——同组织同范围命中同键，不同范围必不同键。"""
+    frag, args = scope
+    if not frag:
+        return ""
+    return sm3(f"{frag}|{'|'.join(map(str, args))}".encode())[:16] + ":"
+
+
 STAT_DIMS = {"state": "state", "rule": "rule_code", "village": "village_code"}
 
 
-def statistics(dim: str, village_code: str | None) -> dict:
-    """按状态/规则/村聚合（键 7：hsf:stat:alerts:{dim}:{scope}，300s）。"""
+def statistics(dim: str, village_code: str | None, scope: tuple[str, list]) -> dict:
+    """按状态/规则/村聚合（键 7：hsf:stat:alerts:{dim}:{scope}，300s；`scope` 语义同 alerts_list）。
+
+    缓存键必须带主体范围摘要：键 7 原先只按入参村码分键，不同村的账号不传村码时命中同一块
+    `…:all`——那样即使查询加了范围过滤，聚合结果仍会经缓存互相泄露。
+    """
     if dim not in STAT_DIMS:
         raise ValueError(f"dim 仅支持 state|rule|village：{dim}")
     col = STAT_DIMS[dim]
-    scope = village_code or "all"
-    items = cached(f"hsf:stat:alerts:{dim}:{scope}", 300,
-                   lambda: _load_statistics(dim, col, village_code), l1_ttl=60)
+    items = cached(f"hsf:stat:alerts:{dim}:{_scope_tag(scope)}{village_code or 'all'}", 300,
+                   lambda: _load_statistics(dim, col, village_code, scope), l1_ttl=60)
     return {"dim": dim, "items": items}
 
 
-def _load_statistics(dim: str, col: str, village_code: str | None) -> list[dict]:
-    where, args = ("WHERE village_code=%s", [village_code]) if village_code else ("", [])
+def _load_statistics(dim: str, col: str, village_code: str | None,
+                     scope: tuple[str, list]) -> list[dict]:
+    where, args = "WHERE 1=1", []
+    if village_code:
+        where += " AND village_code=%s"; args.append(village_code)
+    where, args = _intersect(where, args, scope)
     rows = db.query(f"SELECT {col} k, COUNT(*) c FROM hsf_biz.alert_record {where} "
                     f"GROUP BY {col} ORDER BY c DESC", tuple(args))
     return [{"key": r["k"], "count": int(r["c"])} for r in rows]

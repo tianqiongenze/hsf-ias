@@ -439,6 +439,36 @@ def check_role_scope_single_source(root: Path, findings: list):
                              "子图自带角色优先级表/解析定义，应改用 hsf_common.scope（ADR-HSF-035）"))
 
 
+def check_alert_scope_single_source(root: Path, findings: list):
+    """ADR-HSF-047：告警/通知域的「角色 → 村集谓词」只允许定义在 hsf_common/alert_scope.py。
+
+    docs/28 AB-35 的成因就是这条规则在 iot 写了一遍、在 sim 一遍没写。iot 的 repo 只留转发属性
+    （不是 def），所以 services/*/app 下出现这几个名字的函数定义，即视为又一份实现。
+    规则：alert_scope.py 必存在且含 scope_where/party_of/villages_for；services/*/app 下
+    `def scope_where|party_of|villages_for|_villages_for` 即违规（一律转发共享来源）。"""
+    base = root / "services" / "common" / "hsf_common" / "alert_scope.py"
+    if not base.is_file():
+        findings.append(("告警范围谓词来源缺失", "services/common/hsf_common/alert_scope.py:0",
+                         "alert_scope.py 缺失（ADR-HSF-047：告警/通知域村集谓词集中于 hsf_common）"))
+    else:
+        text = base.read_text(encoding="utf-8", errors="ignore")
+        for needle in ("def scope_where", "def party_of", "def villages_for"):
+            if needle not in text:
+                findings.append(("告警范围谓词来源缺失", f"{base}:0",
+                                 f"alert_scope.py 缺 {needle}（ADR-HSF-047 定义的谓词来源）"))
+    # 来源缺失不提前返回：副本判定与来源判定各自独立成立（也各需一份红证明夹具）
+    dup_re = re.compile(r"^\s*def (?:scope_where|party_of|villages_for|_villages_for)\b", re.M)
+    for p in sorted((root / "services").glob("*/app/**/*.py")):
+        if "__pycache__" in p.parts:
+            continue
+        src = p.read_text(encoding="utf-8", errors="ignore")
+        m = dup_re.search(src)
+        if m:
+            lineno = src[:m.start()].count("\n") + 1
+            findings.append(("子图自带告警范围谓词", f"{p}:{lineno}",
+                             "子图自定义了告警范围谓词/查表函数，应转发 hsf_common.alert_scope（ADR-HSF-047）"))
+
+
 def check_paging_single_source(root: Path, findings: list):
     """ADR-HSF-036：分页边界钳制只允许定义在 hsf_common/paging.py。
 
@@ -494,6 +524,53 @@ def check_manifest_p3_tags(root: Path, findings: list):
                              f"hsf/{svc} 镜像 tag 非 3.0（实测 {hits or '缺失'}，U-2）"))
 
 
+# SQL 写入口台账（第二十轮 ADR-HSF-047；docs/28 G-08 代码半边）：全仓 SQL 写语句只允许出现在下列文件。
+# 2026-12-12 按 AST 实扫全仓 services/ 字符串常量里的 INSERT/REPLACE/UPDATE…SET/DELETE/TRUNCATE/DDL 得出：
+# 8 个服务的 app/repo.py + sim 的租约表模块，共 9 个。此前 G-08 记为「AST 守卫只覆盖 app/repo.py 一个
+# 写入口，写入路径清单待架构裁定」——现在清单由门禁自己维护：新文件里长出写语句即红（未登记），
+# 台账里的文件消失或不再含写语句亦红（台账失效），清单不会悄悄过期。
+WRITE_ENTRY_FILES = frozenset({
+    "services/facility/app/repo.py", "services/iam/app/repo.py", "services/iot/app/repo.py",
+    "services/land/app/repo.py", "services/project/app/repo.py", "services/rs/app/repo.py",
+    "services/sim/app/repo.py", "services/sim/app/clock_lease.py", "services/uplink/app/repo.py",
+})
+WRITE_SQL_RE = re.compile(
+    r"\b(INSERT\s+(?:IGNORE\s+)?INTO|REPLACE\s+INTO|UPDATE\s+[\w.]+\s+SET|DELETE\s+FROM"
+    r"|TRUNCATE(?:\s+TABLE)?|ALTER\s+TABLE|DROP\s+(?:TABLE|INDEX|DATABASE)|CREATE\s+TABLE"
+    r"|LOAD\s+DATA)\b", re.IGNORECASE)
+
+
+def sql_write_files(root: Path) -> set:
+    """含 SQL 写语句字符串常量的服务源文件（相对路径；测试与缓存目录不计）。"""
+    found, base = set(), root / "services"
+    if not base.is_dir():
+        return found
+    for path in sorted(base.rglob("*.py")):
+        if "tests" in path.parts or "__pycache__" in path.parts:
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="ignore"))
+        except SyntaxError:
+            continue
+        if any(isinstance(node, ast.Constant) and isinstance(node.value, str)
+               and WRITE_SQL_RE.search(node.value) for node in ast.walk(tree)):
+            found.add(path.relative_to(root).as_posix())
+    return found
+
+
+def check_write_entries(root: Path, findings: list):
+    """写入路径清单与代码同源：多出的写入口、失效的台账条目各自变红（夹具箱无 services/ 时不判）。"""
+    if not (root / "services").is_dir():
+        return
+    actual = sql_write_files(root)
+    for rel in sorted(actual - WRITE_ENTRY_FILES):
+        findings.append(("SQL 写入口未登记", "%s:0" % rel,
+                         "服务源码出现 SQL 写语句但不在 WRITE_ENTRY_FILES 台账（ADR-HSF-047）"))
+    for rel in sorted(WRITE_ENTRY_FILES - actual):
+        findings.append(("写入口台账失效", "%s:0" % rel,
+                         "台账登记的写入口不存在或已不含写语句，台账须同步（ADR-HSF-047）"))
+
+
 def run(root: Path):
     """对给定仓库根跑完整规则面，返回 (findings, 扫描文件数)。`check` 与 `selftest` 走同一条路径——
     两条路径各自拼一遍检查函数，就成了「selftest 绿的是另一个门禁」。"""
@@ -513,8 +590,10 @@ def run(root: Path):
     check_rs_pure_cpu(root, findings)
     check_uplink_transport(root, findings)
     check_role_scope_single_source(root, findings)
+    check_alert_scope_single_source(root, findings)
     check_paging_single_source(root, findings)
     check_manifest_p3_tags(root, findings)
+    check_write_entries(root, findings)
     if n_files == 0:
         findings.append(("扫描面为空", "%s:0" % root,
                          "仓库根下没扫到任何文件（--root 传错？目录不存在？）——扫不到文件时的 violations=0 不是通过"))
@@ -522,9 +601,11 @@ def run(root: Path):
 
 
 INFO_LINES = (
-    "INFO | CI 组合校验提示（R-26/ADR-HSF-026）: 子图 SDL 变更 → gw 本地组合 "
+    "INFO | CI 组合校验提示（R-26/ADR-HSF-026，ADR-HSF-047 增离线门禁）: 子图 SDL 变更 → 离线超图组合 "
+    "python scripts/supergraph_check.py check（gw 同版 @apollo/composition）→ gw 本地组合 "
     "(node gw/gateway.js 或 gw 容器) → supergraph SDL 快照 diff 留档",
-    "INFO |   内网无 rover：以 gw 组合输出为等价物；快照建议落 docs/adr/ 或 docs/23 附录取证；",
+    "INFO |   内网无 rover：以 supergraph_check 输出的 sdl_sha256/sdl_bytes 与 gw 组合输出为等价物；"
+    "快照建议落 docs/adr/ 或 docs/23 附录取证；",
     "INFO |   R-12 enable_federation_2 门禁项（检查项 7 federation Schema 三查）已并入本清单。",
 )
 
@@ -576,10 +657,12 @@ FIX = {
         "MIN_SIZE = 1\nDEFAULT_MAX_SIZE = 100\n\n"
         "def clamp_page(page, size, max_size=None):\n"
         "    return max(1, page), min(max(size, MIN_SIZE), max_size or DEFAULT_MAX_SIZE)\n"),
-    # 一个文件同时踩中六条每文件规则 + 角色副本 + 分页副本（缺 TIMESCALE_DSN/paho/探针三端点为隐性缺失）
+    # 一个文件同时踩中六条每文件规则 + 角色副本 + 分页副本 + 告警范围谓词副本
+    # （缺 TIMESCALE_DSN/paho/探针三端点为隐性缺失）
     "services/iot/app/main.py": (
         "import re\n\n\n"
         "def _role_of(claims):\n    return claims.get(\"role\")\n\n\n"
+        "def scope_where(role, uid):\n    return \"\", []\n\n\n"
         "def build_page(page, size):\n"
         "    return \"SELECT id FROM t LIMIT %s OFFSET %s\" % (min(size, 100), page)\n\n\n"
         "HOSTS = \"tidb-read.infra.svc\"\n"
@@ -598,6 +681,9 @@ FIX = {
         "enable_federation_2=True)\n"
         "LEGACY = strawberry.Schema(query=Other)\n"),
     "web/index.html": '<script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>\n',
+    # 写入口台账（ADR-HSF-047）：绕过 repo.py 直接拼写语句的文件 → 「SQL 写入口未登记」；
+    # 夹具箱里台账登记的 9 个文件都不存在 → 「写入口台账失效」（两条判定各有一个红证明）
+    "services/uplink/app/direct.py": 'SQL = "INSERT INTO hsf_biz.t(a) VALUES (%s)"\n',
 }
 
 

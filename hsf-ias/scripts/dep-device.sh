@@ -7,8 +7,8 @@
 # 追加进 broker passwd 并滚动生效。**规格③实机验证（own topic 收发/他人 topic 拒绝）为
 # 上线前核验项（docs/08 §6），须在具备集群与设备的运行环境执行。**
 #
-# 用法：scripts/dep-device.sh <deviceCode> <mqttPassword> [namespace]
-#   deviceCode/mqttPassword 取设备注册响应的 mqttUsername/mqttPassword 字段（当次同步执行）。
+# 用法：scripts/dep-device.sh <deviceCode> [namespace]（口令经 env DEVICE_MQTT_PASS 传入——
+#   不走 argv/历史；deviceCode 与 mqttPassword 取设备注册响应的 mqttUsername/mqttPassword 字段）。
 #
 # 红线：
 #   1) 禁用 mosquitto_passwd -c——-c 整文件覆盖重建会抹掉既有设备条目（docs/08 §4 规格①冻结）；
@@ -18,21 +18,24 @@
 set -euo pipefail
 
 DEV="${1:-}"
-PASS="${2:-}"
-NS="${3:-hsf-prod}"
+NS="${2:-hsf-prod}"
 POD="hsf-mosquitto-0"
 
-[ -n "$DEV" ] || { echo "用法: $0 <deviceCode> <mqttPassword> [namespace]"; exit 2; }
-[ -n "$PASS" ] || { echo "用法: $0 <deviceCode> <mqttPassword> [namespace]"; exit 2; }
-[ "$#" -le 3 ] || { echo "用法: $0 <deviceCode> <mqttPassword> [namespace] —— 最多 3 个参数，多给的拒绝而不是忽略" >&2; exit 2; }
+# 口令改走 env（AB-42 分诊整改）：命令行参数会进进程列表（ps -ef）与 shell 历史，
+# 注册响应的一次性明文凭证不该暴露在那两处；env 传给 kubectl exec 的远端进程，
+# 不出现在本机进程列表参数里。DEV 仍是位置参数（设备码非机密）。
+[ -n "$DEV" ] || { echo "用法: $0 <deviceCode> [namespace]（口令经 env DEVICE_MQTT_PASS 传入）"; exit 2; }
+[ -n "${DEVICE_MQTT_PASS:-}" ] || { echo "用法: env DEVICE_MQTT_PASS=<注册响应的 mqttPassword> $0 <deviceCode> [namespace]"; exit 2; }
+[ "$#" -le 2 ] || { echo "用法: $0 <deviceCode> [namespace] —— 口令只经 env DEVICE_MQTT_PASS，不接受位置参数" >&2; exit 2; }
 
 command -v kubectl >/dev/null || { echo "❌ 缺 kubectl"; exit 3; }
 
 kubectl get pod "$POD" -n "$NS" >/dev/null 2>&1 || { echo "❌ broker pod $POD 不在 $NS"; exit 4; }
 
-# 规格①：以注册响应一次性下发的明文凭证执行追加（无 -c；-b 批量模式不落 shell history 之外文件）
-kubectl exec -n "$NS" "$POD" -- \
-  mosquitto_passwd -b /mosquitto/data/passwd "$DEV" "$PASS"
+# 规格①：以注册响应一次性下发的明文凭证执行追加（无 -c；-b 批量模式不落 shell history 之外文件；
+# 口令经 env 进入远端 mosquitto_passwd，不落本机 argv/历史）
+kubectl exec -n "$NS" "$POD" --env DEVICE_MQTT_PASS="$DEVICE_MQTT_PASS" -- \
+  sh -c 'mosquitto_passwd -b /mosquitto/data/passwd "$1" "$DEVICE_MQTT_PASS"' sh "$DEV"
 
 # ACL pattern 行（30-mqtt.yaml 冻结 pattern readwrite hsf/sensor/%u/#）按 username=%u 生效，
 # 无需按设备改 ACL；滚动重启使 password_file 重新加载（规格①步骤 2）

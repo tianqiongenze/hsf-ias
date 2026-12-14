@@ -58,12 +58,16 @@ D-07-6 量级核算（≈2.1 万告警/日）以单发布方为前提：副本�
 |---|---|---|
 | `GET /sim/sensors?villageCode=&metric=&page=&size=` | 设备清单（total/page/size/items） | Bearer JWT |
 | `GET /sim/latest?villageCode=` | 各设备最新值（快路径读 `sensor.last_*`——二期起由 iot flush 维护） | Bearer JWT |
-| `GET /sim/alerts?state=&villageCode=&page=&size=` | 告警分页（只读；写入方=iot 回差状态机） | Bearer JWT |
-| `GET /sim/alerts/statistics?dim=state\|rule\|village&villageCode=` | 告警统计（缓存键 7；iot 写告警后失效同前缀） | Bearer JWT |
-| `GET /alerts`、`GET /alerts/statistics`、`GET /sensor/latest` | 任务文本口径兼容别名 | Bearer JWT |
+| `GET /sim/alerts?state=&villageCode=&page=&size=` | 告警分页（只读；写入方=iot 回差状态机）。**按角色限定村范围**（05 §2.4 告警行）：admin 全县 / town 乡内村集 / village 本村 / keeper 所辖设施所在村集 / coop 关联地块所在村集；入参 `villageCode` 只能与范围取交集，越权查询返回空集 | Bearer JWT（范围 §2.4 告警行） |
+| `GET /sim/alerts/statistics?dim=state\|rule\|village&villageCode=` | 告警统计（缓存键 7；iot 写告警后失效同前缀）。范围口径同上；缓存键带主体范围摘要 | Bearer JWT（范围 §2.4 告警行） |
+| `GET /alerts`、`GET /alerts/statistics` | 任务文本口径兼容别名（同数据同范围，权限不得比正式端点宽） | Bearer JWT（范围 §2.4 告警行） |
+| `GET /sensor/latest` | 任务文本口径兼容别名 | Bearer JWT |
 | `GET /healthz` `GET /readyz` `GET /metrics` | 探针与指标（hsf_common.create_app 提供） | 公开 |
 
 鉴权：`Authorization: Bearer <JWT>`（与网关同一 JWT_SECRET，HS256；缺失/无效 → 401）。
+告警四条读路由的范围谓词取自 `hsf_common.alert_scope.scope_where`（角色由 `hsf_common.scope.jwt_role` 从验签后的
+claims 解出，不接受任何入参覆盖；与 iot REST 共用同一份，ADR-HSF-047）。未知角色/查不到组织/所辖村集为空一律 `1=0`。
+回归钉：`tests/test_alert_scope.py`（五角色 × 四条路由）。`/sim/sensors`、`/sim/latest` 仍为"登录即可"（05 §7.1 端点 2/3 原文，R-38 待裁定）。
 CORS 允许 web 源（env `CORS_ORIGINS`，默认 `*`）。
 
 ## 缓存键（04 号 §8.2）
@@ -71,7 +75,7 @@ CORS 允许 web 源（env `CORS_ORIGINS`，默认 `*`）。
 | 键 | TTL | 失效时机 |
 |---|---|---|
 | `hsf:sim:latest:{villageCode}` | 60s（L1 15s） | 不主动失效（最新值允许秒级陈旧） |
-| `hsf:stat:alerts:{dim}:{scope}` | 300s（L1 60s） | 新告警由 **iot** 写入后 `invalidate_prefix("hsf:stat:alerts:")` |
+| `hsf:stat:alerts:{dim}:{scope}` | 300s（L1 60s） | 新告警由 **iot** 写入后 `invalidate_prefix("hsf:stat:alerts:")`；`{scope}` = `[范围摘要:]村码\|all`（范围摘要=谓词+参数的 SM3 前 16 位；admin 无此段） |
 
 ## env
 

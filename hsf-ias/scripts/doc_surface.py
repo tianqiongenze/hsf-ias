@@ -148,8 +148,10 @@ def conformance_surface() -> dict:
 
 
 def supply_chain_surface() -> dict:
+    """第二十轮起 `supply_chain.py` 也声明 `USAGE_MODES`，与其余门禁同读法；argparse `choices`
+    退为兼容路径（该文件已不再写字面量 choices，`choices=list(USAGE_MODES)` 正则读不出）。"""
     src = SCRIPTS / "supply_chain.py"
-    return {"modes": _argparse_choices(src), "flags": _long_flags(src),
+    return {"modes": _usage_modes(src) or _argparse_choices(src), "flags": _long_flags(src),
             "arg_spec": _arg_spec_modes(src)}
 
 

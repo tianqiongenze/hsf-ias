@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -41,30 +43,40 @@ SKIP_DIRS = {".git", "__pycache__", ".venv-hsf", ".pytest_cache", "node_modules"
 SECRET_PATTERNS = [
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), "私钥明文入库"),
     (re.compile(r"(?i)\b(AKIA[0-9A-Z]{16})\b"), "云访问密钥"),
-    (re.compile(r"(?i)^\s*([A-Z0-9_]*(PASS|SECRET|TOKEN|KEY)[A-Z0-9_]*)\s*[=:]\s*['\"]"
-                r"(?-i:(?!([A-Z0-9_]{12,})['\"]))[^'\"\s]{12,}['\"]"), "疑似硬编码凭据"),
+    (re.compile(r"(?i)\b[A-Z0-9_]*(PASSWORD|PASS|SECRET|TOKEN|KEY)[A-Z0-9_]*\b\s*[=:]\s*['\"]"
+                r"(?-i:(?!([A-Z0-9_]{12,})['\"]))[^'\"\s\$]{6,}['\"]"), "疑似硬编码凭据"),
     (re.compile(r"(?i)^\s*[A-Z0-9_]*PASSWORD[A-Z0-9_]*\s*[=:]\s*['\"][^'\"\s]{6,}['\"]"),
      "疑似硬编码口令"),
     (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]{20,}"), "疑似 Bearer 令牌"),
-]
-# 无"整文件静音"：夹具类命中仍逐条出现在证据里，只是判定为 false-positive（见 _triage_match）；
+]# 无"整文件静音"：夹具类命中仍逐条出现在证据里，只是判定为 false-positive（见 _triage_match）；
 # 台账条目若一轮都不命中任何发现，本身按阻塞处理（见 _stale_triage）。
 SEVERITY = {"secret": "high", "forbidden-dep": "high", "cdn-dependency": "high",
             "cmd-downlink": "high", "shell-injection": "high", "abs-path": "medium",
-            "unsafe-call": "medium"}
+            "unsafe-call": "medium",
+            # 扫描面自证（G-19 代码半边）：没看却报绿的三种形态一律阻塞，且不设分诊台账
+            "scan-blind": "high", "scan-unreadable": "high", "scan-blind-file": "high"}
 
 # 人工分诊台账：每条必须写明判定与依据；未分诊的 high 一律阻塞。
 # 分诊不是"改判合格"——accepted-risk 仍会以 WARN + ownerReview 出现在证据和报告里，
 # false-positive 也必须在证据里逐条可见（禁止整文件静音，防止新凭据混入豁免文件）。
 TRIAGE = [
-    {"rule": "secret", "path": "services/iam/app/repo.py", "contains": "ORG_TREE_KEY",
-     "decision": "false-positive",
-     "reason": "值为 Redis 缓存键命名空间（04 号 §8.2），非凭据",
-     "ownerReview": False},
     {"rule": "secret", "path": "services/iam/app/repo.py", "contains": "DEFAULT_PASSWORD",
      "decision": "accepted-risk",
      "reason": "docs/04 §9.1 冻结的演示种子口令（15 个演示账号），仅用于 hsf-dev 验收；"
                "生产放行前必须由 owner 轮换并改为 env 注入——见 docs/25 R-33",
+     "ownerReview": True},
+    {"rule": "secret", "path": "services/iam/app/repo.py", "contains": "ORG_TREE_KEY",
+     "decision": "false-positive",
+     "reason": "值为 Redis 缓存键命名空间（04 号 §8.2），非凭据",
+     "ownerReview": False},
+    {"rule": "secret", "path": "perf/locustfile.py", "contains": "password: \"hsf@2026\"",
+     "decision": "accepted-risk",
+     "reason": "性能脚本内嵌同一演示口令登录两个种子账号（AB-40 规则扩面前漏网）；"
+               "生产口令轮换时随 R-33 一并处置，与 iam 种子口令同生死",
+     "ownerReview": True},
+    {"rule": "secret", "path": "perf/stress.js", "contains": "password: \"hsf@2026\"",
+     "decision": "accepted-risk",
+     "reason": "k6 脚本模板串内嵌同一演示口令（AB-40 扩面新增命中），随 R-33 一并处置",
      "ownerReview": True},
     {"rule": "forbidden-dep", "path": "scripts/static_gate.py",
      "contains": ["REDIS = ", "const r = "],
@@ -89,6 +101,17 @@ CMD_ALLOWLIST = {"services/iot/app/control.py", "services/iot/tests/test_control
 # 行级规则清单：selftest 按此逐项要求夹具，新增规则必须同时补夹具否则门禁自检失败
 GREP_RULES = ("secret", "forbidden-dep", "cdn-dependency", "cmd-downlink", "abs-path")
 
+# 命令面单一来源（第二十轮，ADR-HSF-047）：广告清单 `USAGE_MODES` = argparse choices = 执行器表
+# `RUNNERS` = selftest 的同源断言对象。此前只有 argparse `choices` 一处字面量，`doc_surface`
+# 靠正则读它——与其余十把门禁的 `USAGE_MODES` 惯用法不同源，新增/改名模式时没有第二处会对账。
+USAGE_MODES = ("sbom", "sast", "sca", "image", "sign", "selftest", "all")
+ARG_HINTS = {"sbom": "", "sast": "", "sca": "", "image": "", "sign": "", "selftest": "", "all": ""}
+ARG_SPEC = {"sbom": (0, 0), "sast": (0, 0), "sca": (0, 0), "image": (0, 0), "sign": (0, 0),
+            "selftest": (0, 0), "all": (0, 0)}    # 模式之外不接受任何位置参数，多余参数 exit=2
+USAGE = ("用法: python scripts/supply_chain.py "
+         + " | ".join("[%s%s]" % (m, ARG_HINTS[m]) for m in USAGE_MODES))
+NOISE_FLAG = "-".join(("-", "", "noise"))   # 未广告选项的样本（不得写成 --xxx 字面量，见 selftest）
+
 
 def iter_files():
     for dirpath, dirnames, filenames in os.walk(ROOT):
@@ -105,6 +128,56 @@ def read_text(path: Path) -> str:
         return path.read_text(encoding="utf-8")
     except (UnicodeDecodeError, OSError):
         return ""
+
+
+def read_source(path: Path) -> str | None:
+    """SAST 扫描读法：读不出内容返回 None（与「空文件」区分开，调用方据此记未扫描项）。"""
+    try:
+        return path.read_text(encoding="utf-8")
+    except (UnicodeDecodeError, OSError):
+        return None
+
+
+def _tracked_code_files() -> list[str] | None:
+    """`git ls-files` 给出的受版本管理源码清单（同样跳过 SKIP_DIRS）——扫描面的独立对账源。
+
+    git 不可用（runner 无 .git、超时）返回 None：如实记为 SKIP，不当作「0 个漏扫」。
+    """
+    try:
+        proc = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"],
+                              capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    out = []
+    for raw in proc.stdout.split(b"\0"):
+        if not raw:
+            continue
+        rel = raw.decode("utf-8", "replace").replace("\\", "/")
+        path = Path(rel)
+        if any(part in SKIP_DIRS for part in path.parts[:-1]):
+            continue
+        if path.suffix in CODE_EXT or path.name.startswith("requirements"):
+            out.append(rel)
+    return out
+
+
+def _blind_findings(findings: list, scanned: set, unreadable: list, tracked: list | None) -> str:
+    """扫描面自证（docs/28 G-19 代码半边，ADR-HSF-047）：三类「没看却报绿」各自变红。
+
+    起因：`sast()` 此前 0 个文件 → 0 发现 → PASS；读不出内容的文件被静默跳过；SKIP_DIRS 或扩展名
+    过滤把某个受管源码目录整个漏掉也不会有任何信号——与第十三轮 `E_REST_BLIND_*` 同一病根。
+    """
+    if not scanned:
+        _finding(findings, "scan-blind", "-", 0, "扫描面为空：iter_files() 一个文件都没读到，0 发现不是 0 风险")
+    for rel in unreadable:
+        _finding(findings, "scan-unreadable", rel, 0, "源码文件读不出内容（编码/权限），未扫描不得当作无发现")
+    if tracked is None:
+        return "SKIP"
+    for rel in sorted(set(tracked) - scanned):
+        _finding(findings, "scan-blind-file", rel, 0, "受版本管理却不在扫描面内（被 SKIP_DIRS/扩展名过滤漏掉）")
+    return "DONE"
 
 
 def sha256(path: Path) -> str:
@@ -149,6 +222,8 @@ def sbom() -> dict:
         note = "syft 可用：本 SBOM 为 stdlib 补集，可另行交叉核对"
     else:
         note = "syft/cdxgen 不可用：SBOM 由 requirements 锁定项 + 源码摘要构成"
+    if not components:
+        note += "；依赖清单为空——0 个依赖不是 0 个风险，按阻塞处理"
     bom = {"bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
            "metadata": {"component": {"type": "platform", "name": "hsf-ias",
                                       "version": os.environ.get("TAG", "workspace")},
@@ -161,24 +236,30 @@ def sbom() -> dict:
                            "declaredIn": c["declaredIn"], "line": c["line"]}
                           for c in components],
            "hsf:sourceDigests": sources, "hsf:unpinnedCount": len(unpinned)}
-    return {"status": "PASS" if not unpinned else "FAIL", "bom": bom, "unpinned": unpinned,
+    return {"status": "PASS" if components and not unpinned else "FAIL", "bom": bom, "unpinned": unpinned,
             "components": len(components), "sources": len(sources),
-            "note": "ADR-HSF-033：裸名依赖属阻塞项，不得以 WARN 形式合入"}
+            "note": "ADR-HSF-033：裸名依赖属阻塞项，不得以 WARN 形式合入"
+                    + ("" if components else "；依赖清单为空属阻塞项（G-19 代码半边）")}
 
 
 # ── SAST ────────────────────────────────────────────────────────────────
 def sast() -> dict:
     findings = []
     lines_cache = {}
+    scanned, unreadable = set(), []
 
     def line_text(rel, lineno):
         if rel not in lines_cache:
             lines_cache[rel] = read_text(ROOT / rel).splitlines()
         rows = lines_cache[rel]
-        return rows[lineno - 1] if 0 < lineno <= len(rows) else ""
+        return rows[lineno - 1] if 0 < lineno < len(rows) + 1 else ""
 
     for rel, path in iter_files():
-        text = read_text(path)
+        text = read_source(path)
+        scanned.add(rel)
+        if text is None:
+            unreadable.append(rel)        # 读不出内容的源码不得当作「无发现」（docs/28 G-19 代码半边）
+            continue
         if not text:
             continue
         for lineno, line in enumerate(text.splitlines(), 1):
@@ -204,6 +285,7 @@ def sast() -> dict:
         if path.suffix == ".py":
             findings.extend(_python_ast_findings(rel, text))
 
+    reconcile = _blind_findings(findings, scanned, unreadable, _tracked_code_files())
     matched = set()
     for f in findings:
         f["severity"] = SEVERITY.get(f["rule"], "medium")
@@ -219,7 +301,8 @@ def sast() -> dict:
     return {"status": status, "violations": len(findings) + len(stale),
             "blocking": len(blocking) + len(stale), "triaged": len(matched),
             "staleTriage": len(stale), "staleEntries": stale,
-            "ownerReviewRequired": len(review), "findings": findings}
+            "ownerReviewRequired": len(review), "scanned": len(scanned),
+            "trackedReconcile": reconcile, "findings": findings}
 
 
 def _needles(entry: dict) -> list:
@@ -427,6 +510,62 @@ def selftest() -> dict:
         TRIAGE[:] = saved
     if not fixtures:
         failures.append({"case": "fixtures-present", "expect": str(FIXTURES_PATH)})
+    # 命令面同源（第二十轮）：广告清单、执行器表、参数界三处逐键相等；参数层只认已广告的形状
+    if set(RUNNERS) != set(USAGE_MODES) - {"all"}:
+        failures.append({"case": "surface:usage-vs-runners",
+                         "expect": "USAGE_MODES（去掉 all）与执行器表逐键相等，多出或缺少模式即红"})
+    if set(ARG_SPEC) != set(USAGE_MODES):
+        failures.append({"case": "surface:arg-spec", "expect": "ARG_SPEC 键集合 == USAGE_MODES"})
+    cases += 2
+    # 噪声旗标在运行时拼出来：写成字面量就会被 doc_surface 的 `_long_flags` 当成本工具的已知选项，
+    # 文档里写错的 `--noise` 反而查不出来（本轮首跑即被 doc_surface selftest 当场抓红）
+    for argv in (["viruscan"], ["sast", "extra"], [NOISE_FLAG], ["sbom", "sast"]):
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                _parse_args(argv)
+        except SystemExit as exit_:
+            if exit_.code != 2:
+                failures.append({"case": "surface:argv:" + " ".join(argv),
+                                 "expect": "未广告的参数 exit=2", "got": exit_.code})
+        else:
+            failures.append({"case": "surface:argv:" + " ".join(argv),
+                             "expect": "未广告的参数 exit=2", "got": "被静默接受"})
+        cases += 1
+    if _parse_args([]).mode != "all":
+        failures.append({"case": "surface:bare-run", "expect": "省略模式时等于 all", "got": "其他"})
+    cases += 1
+    # 扫描面自证（G-19 代码半边）：三类「没看却报绿」各自必红且阻塞；全覆盖时不得凭空造出发现
+    blind = [
+        ("空扫描面必红", set(), [], ["a.py"], ["scan-blind", "scan-blind-file"], "DONE"),
+        ("读不出内容的源码必红", {"a.py"}, ["b.js"], ["a.py", "b.js"],
+         ["scan-blind-file", "scan-unreadable"], "DONE"),
+        ("受管源码漏扫必红", {"a.py"}, [], ["a.py", "services/x/app/y.py"], ["scan-blind-file"], "DONE"),
+        ("git 不可用如实记 SKIP", {"a.py"}, [], None, [], "SKIP"),
+        ("全覆盖不造发现", {"a.py", "services/x/app/y.py"}, [], ["services/x/app/y.py", "a.py"], [], "DONE"),
+    ]
+    for name, scanned, unreadable, tracked, want_rules, want_reconcile in blind:
+        cases += 1
+        found: list = []
+        reconcile = _blind_findings(found, scanned, unreadable, tracked)
+        rules = sorted(f["rule"] for f in found)
+        if rules != want_rules or reconcile != want_reconcile \
+                or any(SEVERITY[f["rule"]] != "high" for f in found):
+            failures.append({"case": "scan-blind:" + name,
+                             "expect": (want_rules, want_reconcile, "阻塞"),
+                             "got": (rules, reconcile)})
+    # 依赖清单为空必红（同为 G-19 代码半边）：没读到任何 requirements 锁定项时 SBOM 不得 PASS
+    global collect_pins, iter_files
+    saved_pins, saved_files = collect_pins, iter_files
+    try:
+        collect_pins, iter_files = (lambda: []), (lambda: iter(()))
+        empty = sbom()
+    finally:
+        collect_pins, iter_files = saved_pins, saved_files
+    cases += 1
+    if empty["status"] != "FAIL" or empty["components"] != 0:
+        failures.append({"case": "sbom-empty", "expect": "依赖清单为空 → FAIL（0 个依赖不是 0 个风险）",
+                         "got": (empty["status"], empty["components"])})
     return {"status": "PASS" if not failures else "FAIL", "cases": cases,
             "violations": len(failures), "findings": failures,
             "note": "自检只验证规则命中能力，不代表仓库扫描结果"}
@@ -439,17 +578,26 @@ def write_evidence(name: str, payload: dict) -> str:
     return target.relative_to(ROOT.parent).as_posix()
 
 
-def main() -> int:
+# 执行器表：`all` 按此顺序逐个跑（sbom → sign → selftest）；键集合由 selftest 与 USAGE_MODES 对账
+RUNNERS = {"sbom": sbom, "sast": sast, "sca": sca, "image": image_scan, "sign": sign,
+           "selftest": selftest}
+
+
+def _parse_args(argv: list[str] | None):
     parser = argparse.ArgumentParser(description="HSF supply-chain gate")
-    parser.add_argument("mode", nargs="?", default="all",
-                        choices=["sbom", "sast", "sca", "image", "sign", "selftest", "all"])
-    args = parser.parse_args()
-    runners = {"sbom": sbom, "sast": sast, "sca": sca, "image": image_scan, "sign": sign,
-               "selftest": selftest}
-    modes = list(runners) if args.mode == "all" else [args.mode]
+    parser.add_argument("mode", nargs="?", default="all", help="省略时等于 all")
+    args = parser.parse_args(argv)
+    if args.mode not in USAGE_MODES:        # 模式清单只认 USAGE_MODES 一处，不另写字面量 choices
+        parser.error("invalid choice: %r (choose from %s)" % (args.mode, ", ".join(USAGE_MODES)))
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    modes = list(RUNNERS) if args.mode == "all" else [args.mode]
     results, evidence = {}, []
     for mode in modes:
-        result = runners[mode]()
+        result = RUNNERS[mode]()
         result["mode"] = mode
         evidence.append(write_evidence(mode, result))
         results[mode] = result

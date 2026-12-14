@@ -14,13 +14,13 @@ http 模式还要求响应携带观测日期（observed_on/date 等于请求日�
 （WEATHER_MAX_AGE_HOURS，缺省 48h）；请求或校验失败时不回退合成数据。
 """
 import datetime as dt
-import json
 import math
 import os
 import threading
 import time
 import urllib.parse
-import urllib.request
+
+from hsf_common import outbound
 
 # Kc 三档（FAO-56 表 17 简化；作物缺省=粮饲通用，village/parcel 级可后补）
 KC_STAGES = {"initial": 0.5, "mid": 1.0, "late": 0.7}
@@ -146,12 +146,12 @@ def http_daily_weather(lat_deg: float, lon_deg: float | None = None,
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     try:
         # 出站边界：url 只来自 WEATHER_URL 环境变量（部署期注入的**已授权**天气源，ADR-HSF-030/046
-        # 门禁口径），查询参数经 urlencode 转义；失败即 RuntimeError fail-closed，不静默回退。
+        # 门禁口径），查询参数经 urlencode 转义；请求本身经 hsf_common.outbound 守卫——仅 https、
+        # 主机解析后拒绝 localhost/环回/私有/保留地址、连接固定到已校验地址、不跟随重定向
+        # （ADR-HSF-047）。失败即 RuntimeError fail-closed，不静默回退。
         query = urllib.parse.urlencode({"lat": lat_deg, "lon": lon_deg, "date": day.isoformat()})
         separator = "&" if urllib.parse.urlsplit(url).query else "?"
-        request = urllib.request.Request(f"{url}{separator}{query}", headers=headers, method="GET")
-        with urllib.request.urlopen(request, timeout=5.0) as response:
-            raw = json.loads(response.read().decode("utf-8"))
+        raw = outbound.get_json(f"{url}{separator}{query}", headers=headers, timeout=5.0)
         fields = ("t_max", "t_min", "rh_mean", "u2", "rs")
         weather = {name: float(raw[name]) for name in fields}
         weather["doy"] = int(raw.get("doy", day.timetuple().tm_yday))

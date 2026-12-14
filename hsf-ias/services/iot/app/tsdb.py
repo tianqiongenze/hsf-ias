@@ -1,7 +1,11 @@
 """iot TimescaleDB 访问：psycopg2 线程级连接复用 + execute_values 批量写。
 
 对齐：hsf/docs/07 §3.2（hypertable DDL/写入形态冻结）、CONVENTIONS-P2 T-2。
-连接串 env TIMESCALE_DSN（manifest 注入 postgresql://hsf:{TIMESCALE_PASS}@hsf-timescale:5432/hsf_ts）。
+连接串 env TIMESCALE_DSN（manifest 注入 postgresql://hsf:$(TIMESCALE_PASS)@hsf-timescale:5432/hsf_ts，
+k8s/20-services.yaml:453——manifest 以 $(TIMESCALE_PASS) 引用同一 Secret 的另一键，仓库内不拼值）。
+**本模块没有代码缺省 DSN**（R-07 同口径：值由 hsf-secrets 注入，源码不内置可连通的回退串；Mimosa
+AB-42 分诊后整改）——env 缺失时服务仍可导入（不连库的模块级操作不受影响），但首笔连接即抛错，
+由调用方按各自 fail-closed 处置；本地单测不依赖真实库（打桩 execute_values_insert / conn）。
 hypertable/连续聚合/策略由 scripts/init-ts.sh 初始化（D-07-8：iot 不做 DDL，只写数据）。
 """
 import os
@@ -11,13 +15,17 @@ import psycopg2
 import psycopg2.extensions
 import psycopg2.extras   # execute_values 所在模块（W2-4：W2-3 修复误删此导入致 flush 全败回队）
 
-DSN = os.environ.get("TIMESCALE_DSN", "postgresql://hsf:hsf@localhost:5432/hsf_ts")
+DSN = os.environ.get("TIMESCALE_DSN", "")
 PAGE_SIZE = 500  # execute_values 页大小（docs/07 §3.2 冻结）
 
 _local = threading.local()
 
 
 def _connect() -> psycopg2.extensions.connection:
+    if not DSN:
+        # R-07 同口径：缺 DSN 是配置缺失，不是"连本地试试"——抛错而非回退缺省串
+        raise RuntimeError("env TIMESCALE_DSN 未设置（fail-closed：值由 hsf-secrets 注入，"
+                           "manifest 以 $(TIMESCALE_PASS) 引用；禁止源码内置回退连接串）")
     return psycopg2.connect(DSN, connect_timeout=3)
 
 

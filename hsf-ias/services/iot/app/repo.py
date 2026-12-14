@@ -9,6 +9,7 @@
 """
 import collections
 import datetime as dt
+import functools
 import hashlib
 import json
 import secrets
@@ -19,7 +20,8 @@ from hsf_common import db
 from hsf_common.cache import invalidate_prefix
 from hsf_common.crypto import sm3
 from hsf_common.paging import clamp_page
-from hsf_common.scope import FACILITY_PRIORITY, widest_of
+from hsf_common import alert_scope as _alert_scope
+from hsf_common import scope as _scope
 
 from . import decision, metrics, rules, tsdb
 
@@ -603,66 +605,28 @@ def evaluator_loop(eval_queue: BatchQueue, engine, registry: SensorRegistry, par
 
 
 # ── 数据范围（05 §2.4 矩阵 + docs/07 §4.5 notify 读取模型；role 取自 JWT）──────────
+# ADR-HSF-047：算法、查表 SQL 与缓存只有一份，在 hsf_common.scope（jwt_role）与
+# hsf_common.alert_scope（party_of / villages_for / scope_where）——iot REST 与 sim REST 读的是
+# 同一张 alert_record 的同一列，这条规则此前只写在 iot 这一边（docs/28 AB-35）。
+# 下面四个名字是纯转发的模块属性，不是函数定义（static_gate「子图自带告警范围谓词」判定不允许
+# services/*/app 下再出现这几个名字的 def）。它们存在的理由只有一个：保住既有调用名与打桩点
+# （test_scope_matrix 打桩 repo.party_of/_villages_for），所以转发必须**在调用时**解析这些名字。
 
-_org_cache: dict[int, tuple[float, dict]] = {}
-_villages_cache: dict[str, tuple[float, list]] = {}
-SCOPE_TTL = 60.0
-
-
-def jwt_role(user: dict) -> str | None:
-    """JWT roles 列表 → 单角色（解析规则在 hsf_common.scope，ADR-HSF-035；与 facility 同口径）。"""
-    return widest_of(user.get("roles"), FACILITY_PRIORITY) or None
-
-
-def party_of(user_id: int) -> dict:
-    """x-user-id(JWT sub) → party {org_code, role}（read pool 直查，进程内缓存 60s）。"""
-    hit = _org_cache.get(user_id)
-    if hit and hit[0] > time.monotonic():
-        return hit[1]
-    row = db.query("SELECT org_code, role FROM hsf_md.party WHERE id=%s", (user_id,), one=True) \
-        or {"org_code": "", "role": ""}
-    _org_cache[user_id] = (time.monotonic() + SCOPE_TTL, row)
-    return row
+jwt_role = _scope.jwt_role
+party_of = _alert_scope.party_of
+_villages_for = _alert_scope.villages_for
 
 
-def _villages_for(role: str, user_id: int, org_code: str) -> list[str]:
-    """keeper=所辖设施所在村集 / coop=关联地块所在村集（05 §2.4；docs/07 §4.5 同口径）。"""
-    key = f"{role}:{user_id}"
-    hit = _villages_cache.get(key)
-    if hit and hit[0] > time.monotonic():
-        return hit[1]
-    if role == "keeper":
-        rows = db.query(
-            "SELECT DISTINCT f.village_code FROM hsf_biz.facility_workorder w "
-            "JOIN hsf_md.facility f ON w.facility_code = f.code WHERE w.assignee_id=%s",
-            (user_id,))
-    elif role == "coop":
-        rows = db.query("SELECT DISTINCT village_code FROM hsf_md.land_parcel WHERE holder_id=%s",
-                        (user_id,))
-    else:
-        rows = []
-    villages = [r["village_code"] for r in rows if r.get("village_code")]
-    _villages_cache[key] = (time.monotonic() + SCOPE_TTL, villages)
-    return villages
+def _org_lookup(user_id: int) -> dict:
+    return party_of(user_id)
 
 
-def scope_where(role: str | None, user_id: int, col: str = "village_code") -> tuple[str, list]:
-    """按角色生成村过滤 SQL 片段（admin=不过滤；返回 (fragment, args)，空片段=无过滤）。"""
-    if role == "admin":
-        return "", []
-    org = party_of(user_id)
-    org_code = org.get("org_code") or ""
-    if role == "town":
-        return (f"{col} LIKE %s", [org_code[:9] + "%"]) if org_code else ("1=0", [])
-    if role == "village":
-        return (f"{col} = %s", [org_code]) if org_code else ("1=0", [])
-    if role in ("keeper", "coop"):
-        villages = _villages_for(role, user_id, org_code)
-        if not villages:
-            return "1=0", []
-        marks = ",".join(["%s"] * len(villages))
-        return f"{col} IN ({marks})", list(villages)
-    return "1=0", []  # 未知角色：查询面空集（越权返回空集，05 §2.4）
+def _village_lookup(role: str, user_id: int, org_code: str) -> list[str]:
+    return _villages_for(role, user_id, org_code)
+
+
+scope_where = functools.partial(_alert_scope.scope_where,
+                                org_of=_org_lookup, villages_of=_village_lookup)
 
 
 # ── 查询（docs/07 §4.6 端点 1/3/4/5 契约；字段口径同 05 §7.1）─────────────────────

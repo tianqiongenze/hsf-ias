@@ -43,7 +43,7 @@ if [ -n "$TS_POD" ] && kubectl -n "$NS" get pod "$TS_POD" >/dev/null 2>&1; then
   MODE="kubectl-exec:$TS_POD"
   # PGUSER 必须显式：exec 进容器 psql 默认取 OS 用户（root）→ FATAL role "root" does not exist
   # （2026-11-08 部署实测）；PGPASSWORD+PGUSER 与 local-psql 通道的 -U/-w 语义对齐
-  tsql()    { kubectl -n "$NS" exec -i "$TS_POD" -- env PGPASSWORD="$TIMESCALE_PASS" PGUSER="$TS_USER" psql "$@"; }
+  tsql()    { kubectl -n "$NS" exec -i "$TS_POD" -- env PGPASSWORD="$TIMESCALE_PASS" PGUSER="$TS_USER" psql "$@"; }  # 口令来自 env TIMESCALE_PASS（部署期注入），经 env 传入远端进程，不写进仓库
   pgready() { kubectl -n "$NS" exec "$TS_POD" -- pg_isready -h "$TS_HOST" -p "$TS_PORT" -U "$TS_USER" -t 2 -q; }
 else
   command -v psql >/dev/null 2>&1 || { echo "INIT-TS-FAIL | 无 kubectl 可用 pod 且本机无 psql（用执行方式 B）"; exit 1; }

@@ -580,7 +580,7 @@ type Mutation {
 | 2 | `GET /sim/sensors` | query：`villageCode`、`metric`、`page`、`size` | `{"total":48,"page":1,"size":20,"items":[{sensorCode,metric,villageCode,parcelCode,status,lastValue,lastRecordedAt}]}` | 登录 | — | FR-501 |
 | 3 | `GET /sim/latest` | query：`villageCode` | `{"items":[{sensorCode,metric,value,recordedAt}]}`（快路径读 `sensor.last_*`，缓存键 10） | 登录 | — | FR-502③ |
 | 4 | `GET /sim/alerts` | query：`state`(OPEN/PROCESSING/CLOSED)、`villageCode`、`page`、`size` | `{"total":…,"page":…,"size":…,"items":[{id,sensorCode,ruleCode,metric,trigValue,trigTime,villageCode,state,handledBy,handledAt,closedAt,note}]}` | 登录（范围 §2.4 告警行） | — | FR-504 |
-| 5 | `GET /sim/alerts/statistics` | query：`dim=state\|rule\|village`、`villageCode` | `{"dim":"village","items":[{"key":"53060010101","count":12},…]}`（缓存键 7/8） | 登录 | — | FR-505 |
+| 5 | `GET /sim/alerts/statistics` | query：`dim=state\|rule\|village`、`villageCode` | `{"dim":"village","items":[{"key":"53060010101","count":12},…]}`（缓存键 7/8） | 登录（范围 §2.4 告警行） | — | FR-505 |
 | 6 | `POST /sim/alerts/{id}/transition` | body：`{"action":"handle"\|"close","note":"…"}` | 告警对象（更新后） | admin/town/village | **二期实现（A-05-2）**；接口冻结于本期契约为 P2 | FR-504（最低口径=端点 4/5） |
 | 7 | `GET /healthz` `GET /readyz` `GET /metrics` | — | 探针/Prometheus text | 公开/公开/内网 | — | NFR-08 |
 
@@ -593,6 +593,23 @@ type Mutation {
 > 台账与门禁都不接受"把问题改成答案"。入口：`python scripts/rest_contract_check.py selftest`、
 > `python scripts/rest_contract_check.py check <仓库根>`。见 `docs/25` §17.15、**ADR-HSF-039**、`docs/28` AB-26、
 > `docs/27` CTR-10。
+>
+> **第二十轮补正（AB-35：告警读路由的范围从未落到 sim 这一边）**：§2.4 的 `alerts（sim REST）` 行与端点 4 的权限列
+> 自一期冻结起就要求按角色限定村范围，但 sim 的实现只校验登录——村范围完全取决于调用方自报的 `villageCode`，任意村账号
+> 不传村码即可读全县告警与统计；同一张 `alert_record` 的 4 条读路由（端点 4、端点 5 与两条兼容别名
+> `GET /alerts`、`GET /alerts/statistics`）全部如此（规则在 iot REST 那一侧是实现了的，sim 这一侧从来没写）。
+> 第二十轮处置（**ADR-HSF-047**）：
+> ① 四条路由统一带主体范围谓词；算法与查表只在 `hsf_common/alert_scope.py` 一份（iot REST 与 sim REST 共用，角色解析仍取
+> `hsf_common.scope.jwt_role`），入参 `villageCode` 只能与范围取**交集**，越权查询返回空集（§2.4 越权行：查询→空集，不是 403）；
+> ② 端点 5 与两条别名的权限列由"登录"补正为"登录（范围 §2.4 告警行）"——它们读的是同一张表的聚合，只收端点 4 等于没收；
+> 这是**收紧**，admin 的调用形状与响应逐字不变，村/乡账号不传村码时由"全县"变为"本范围"；
+> ③ 键 7 的 `{scope}` 段增补主体范围摘要（`docs/04` §8 键 7），admin 键逐字不变；
+> ④ 端点 2/3（`/sim/sensors`、`/sim/latest`）的权限列仍是"登录"（§2.4 没有 sensors/latest 行），**不在本次改动内**——
+> iot 二期的 `GET /devices` 读同一张 `hsf_biz.sensor` 却按范围过滤，两处口径不一致，登记 **R-38** 待 owner 裁定；
+> 裁定之前不得把端点 2/3 当作"已按范围收口"来引用。
+> 回归钉：`hsf-ias/services/sim/tests/test_alert_scope.py`（五角色 × 四条路由 + 缓存分键 + 结构钉）；静态门禁新增
+> 「子图自带告警范围谓词」「告警范围谓词来源缺失」两条判定（`static_gate.py`）。修前红原件 `hsf-ias/logs/ab35_red_r20.txt`、
+> 反证副本 `hsf-ias/logs/vac_r20.py`，红→绿记录见 `docs/25` §17.23、`docs/28` AB-35。
 
 ### 7.2 告警规则引擎（一期 4 条，阈值在 04 号 §4.7/本文双冻结）
 

@@ -121,9 +121,15 @@ def vigor_by_scene(scene_code: str) -> list[dict]:
 
 
 def jwt_role(user: dict) -> str | None:
-    """JWT 角色透传（对齐 iot repo.jwt_role 语义：admin/town/village/keeper 首角色）。"""
-    roles = user.get("roles") or []
-    return roles[0] if roles else None
+    """JWT 角色解析（ADR-HSF-035：与 iot/facility 同一算法，取自 hsf_common.scope）。
+
+    历史注记：本函数曾写 `roles[0]`——按令牌数组顺序取首角色，同一主体会因签发顺序不同得到
+    不同角色（land/project 修过的同型缺陷，ADR-HSF-035）。第二十轮改为共享解析；rs 的两个
+    查询端点（vigor/alerts）目前不按角色过滤（三期"登录态"口径，docs/08 §2.4 / R-38），
+    故本修正在当下零行为变化，只是拆掉一颗顺序依赖的地雷。
+    """
+    from hsf_common.scope import jwt_role as _shared
+    return _shared(user)
 
 
 def vigor_list(scene_code: str | None, parcel_code: str | None, level: str | None,

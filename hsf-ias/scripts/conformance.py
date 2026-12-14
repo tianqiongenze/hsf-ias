@@ -666,6 +666,9 @@ ARG_HINTS = {"fingerprint": " [--update]", "samples": " [目录]", "verify": " [
 # 可选位置参数为 0，故 (1, 1)；`...` 的可重复面是运行时行为不是文案承诺，不进 ARG_SPEC——
 # 想广告它就在 ARG_HINTS 里加无旗标方括号并同步放宽 max。clitest 断言
 # max−min == 文案可选数，结构与文案互相对账。
+# `samples`/`verify` 的下界保持 0（第二十轮 ADR-HSF-047 裁定，不再是悬而未决）：省略目录时
+# 落在 `default_corpus()`——证据目录下，是语料唯一允许写进仓库内的位置（见 `_corpus_target`）；
+# 强制显式目录等于把操作者推去手敲路径，正好把语料写进被审计的工作树（第十三轮事故同型）。
 ARG_SPEC = {"manifest": (0, 0), "fingerprint": (0, 0), "selftest": (0, 0), "clitest": (0, 0),
             "samples": (0, 1), "verify": (0, 1), "check": (1, 1)}
 USAGE = "用法: conformance.py " + " | ".join(
@@ -785,6 +788,28 @@ def clitest() -> dict:
                              ["samples", str(ROOT / "leak-probe")], 2, "语料不得写进门禁自己扫描的面")
             cases += _expect(findings, "verify 落在被审计仓库内 exit=2（同一条边界）",
                              ["verify", str(ROOT / "leak-probe")], 2, "语料不得写进门禁自己扫描的面")
+            # ADR-HSF-047 裁定：默认语料目录保留，所以下界是 0；改下界必须先改这条裁定。
+            # 后两条实跑证明「裸跑 samples 写的目录」就是「裸跑 verify 读的目录」——两处若不同源，
+            # verify 会因缺 expected.json 当场红。
+            if ARG_SPEC["samples"] != (0, 1) or ARG_SPEC["verify"] != (0, 1):
+                findings.append({"case": "默认语料目录裁定（ADR-HSF-047）",
+                                 "expect": "samples/verify 的界为 (0, 1)：目录可省",
+                                 "got": {"samples": list(ARG_SPEC["samples"]),
+                                         "verify": list(ARG_SPEC["verify"])}})
+            cases += 1
+            # 目录名本身也是文档口径（docs/00 §9.17、docs/05 §12、docs/25 §17.19 写的都是
+            # `logs/conformance/samples/`）：只钉「在证据目录下」的话，改名成 corpus/ 自证照样绿
+            # （第二十轮反证 D8 首跑即如此）。这里独立再写一遍文档里的名字，两处必须相等。
+            if default_corpus() != LOG_DIR / "samples":
+                findings.append({"case": "默认语料目录 = 证据目录下的 samples/（文档原文口径）",
+                                 "expect": str(LOG_DIR / "samples"), "got": str(default_corpus())})
+            cases += 1
+            cases += _expect(findings, "samples 裸跑落在默认语料目录（证据目录下）", ["samples"], 0,
+                             "samples=PASS",
+                             extra=lambda text: ("dir=%s" % default_corpus()) in text
+                             or "dir= 不是默认语料目录 %s" % default_corpus())
+            cases += _expect(findings, "verify 裸跑读的就是 samples 裸跑写的那个目录", ["verify"], 0,
+                             "verify=PASS")
             cases += _expect(findings, "fingerprint 传目录 exit=2（该模式不接受参数）",
                              ["fingerprint", str(tmp / "corpus")], 2, "用法")
             cases += _expect(findings, "selftest 传参数 exit=2（该模式不接受参数）",
@@ -883,6 +908,15 @@ def _corpus_target(mode: str, raw: str):
     return target
 
 
+def default_corpus() -> Path:
+    """`samples`/`verify` 省略目录参数时的语料目录：证据目录下的 `samples/`（ADR-HSF-047 裁定保留）。
+
+    每次调用现取 `LOG_DIR`：clitest 会把证据目录换到临时目录，裸跑必须跟着落到那里，
+    不能在导入时算死一个指向真实仓库的路径。
+    """
+    return LOG_DIR / "samples"
+
+
 def main(argv) -> int:
     mode = argv[1] if len(argv) > 1 else ""
     rest = argv[2:]
@@ -939,7 +973,7 @@ def main(argv) -> int:
             print("用法: conformance.py samples%s（目录参数只接受一个）" % ARG_HINTS["samples"],
                   file=sys.stderr)
             return 2
-        target = _corpus_target("samples", rest[0]) if rest else LOG_DIR / "samples"
+        target = _corpus_target("samples", rest[0]) if rest else default_corpus()
         if target is None:
             return 2
         corpus = sample_corpus(target)
@@ -961,7 +995,7 @@ def main(argv) -> int:
             print("用法: conformance.py verify%s（目录参数只接受一个）" % ARG_HINTS["verify"],
                   file=sys.stderr)
             return 2
-        target = _corpus_target("verify", rest[0]) if rest else LOG_DIR / "samples"
+        target = _corpus_target("verify", rest[0]) if rest else default_corpus()
         if target is None:
             return 2
         if not (target / "expected.json").is_file():

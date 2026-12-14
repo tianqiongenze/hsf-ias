@@ -116,6 +116,12 @@ run_contract() {
   # same shape as static_gate's round-18 selftest. `--quiet` stays the documented silent form.
   "$PYTHON_BIN" "$ROOT/scripts/sdl_contract_check.py" selftest
   "$PYTHON_BIN" "$ROOT/scripts/sdl_contract_check.py" check --quiet
+  # Round 20 (ADR-HSF-047): the five real subgraph SDLs (printed by the same function that serves
+  # `_service { sdl }`) must compose into a supergraph with the gateway's own @apollo/composition —
+  # docs/28 G-17 (1) stops being "only provable the moment the gateway boots". Absent node or
+  # gw/node_modules is reported as SKIP, never PASS; STRICT=1 turns that SKIP into a block.
+  "$PYTHON_BIN" "$ROOT/scripts/supergraph_check.py" selftest
+  "$PYTHON_BIN" "$ROOT/scripts/supergraph_check.py" check
   # Round 12: the same rule for the REST surface (docs/28 G-17 的 REST 半边) — every documented
   # METHOD /path must hit a real route, every registered route must be documented, and the
   # deferral ledger cannot hold invented or stale exemptions. Surfaces read from source by AST.
