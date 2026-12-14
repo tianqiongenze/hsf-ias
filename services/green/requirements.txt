@@ -1,0 +1,1 @@
+# gh-green 服务依赖（base 之外无增量；P1 全部依赖在 requirements-base.txt）

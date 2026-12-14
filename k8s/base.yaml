@@ -1,0 +1,89 @@
+# gh-platform K8s manifest（P1：base 单文件，四基础件 + 两服务；overlay 留 P2）
+# 凭据全部 secretKeyRef（gh-secrets 由 scripts/gen-secrets.sh 生成，不入库——CONVENTIONS §2）
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gh-prod
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: gh-secrets
+  namespace: gh-prod
+type: Opaque
+stringData: {}          # 由 gen-secrets.sh 按 env 文件填充（GH_JWT_SECRET/GH_FIELD_KEY/GH_TIDB_*/GH_REDIS_URL 等）
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gh-iam
+  namespace: gh-prod
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: gh-iam}
+  template:
+    metadata:
+      labels: {app: gh-iam}
+    spec:
+      containers:
+      - name: gh-iam
+        image: gh-platform/gh-iam:latest
+        ports: [{containerPort: 8091}]
+        env:
+        - {name: GH_JWT_SECRET, valueFrom: {secretKeyRef: {name: gh-secrets, key: GH_JWT_SECRET}}}
+        - {name: GH_TIDB_HOST, value: gh-tidb}
+        - {name: GH_TIDB_PORT, value: "4000"}
+        - {name: GH_TIDB_USER, valueFrom: {secretKeyRef: {name: gh-secrets, key: GH_TIDB_USER}}}
+        - {name: GH_TIDB_PASS, valueFrom: {secretKeyRef: {name: gh-secrets, key: GH_TIDB_PASS}}}
+        readinessProbe: {httpGet: {path: /readyz, port: 8091}, initialDelaySeconds: 3, periodSeconds: 5}
+        livenessProbe: {httpGet: {path: /healthz, port: 8091}, initialDelaySeconds: 5, periodSeconds: 10}
+        resources:
+          requests: {cpu: 250m, memory: 256Mi}
+          limits: {cpu: 500m, memory: 512Mi}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: gh-iam, namespace: gh-prod}
+spec:
+  selector: {app: gh-iam}
+  ports: [{port: 31091, targetPort: 8091}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gh-green
+  namespace: gh-prod
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: gh-green}
+  template:
+    metadata:
+      labels: {app: gh-green}
+    spec:
+      containers:
+      - name: gh-green
+        image: gh-platform/gh-green:latest
+        ports: [{containerPort: 8092}]
+        env:
+        - {name: GH_JWT_SECRET, valueFrom: {secretKeyRef: {name: gh-secrets, key: GH_JWT_SECRET}}}
+        - {name: GH_TIDB_HOST, value: gh-tidb}
+        - {name: GH_TIDB_USER, valueFrom: {secretKeyRef: {name: gh-secrets, key: GH_TIDB_USER}}}
+        - {name: GH_TIDB_PASS, valueFrom: {secretKeyRef: {name: gh-secrets, key: GH_TIDB_PASS}}}
+        - {name: GH_TIMESCALE_DSN, valueFrom: {secretKeyRef: {name: gh-secrets, key: GH_TIMESCALE_DSN}}}
+        readinessProbe: {httpGet: {path: /readyz, port: 8092}, initialDelaySeconds: 3, periodSeconds: 5}
+        livenessProbe: {httpGet: {path: /healthz, port: 8092}, initialDelaySeconds: 5, periodSeconds: 10}
+        resources:
+          requests: {cpu: 250m, memory: 256Mi}
+          limits: {cpu: 500m, memory: 512Mi}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: gh-green, namespace: gh-prod}
+spec:
+  selector: {app: gh-green}
+  ports: [{port: 31092, targetPort: 8092}]
+---
+# 基础件（TiDB/TimescaleDB/Redis/Mosquitto）P1 用 compose 本地起；K8s StatefulSet 留 P2（多园区前）

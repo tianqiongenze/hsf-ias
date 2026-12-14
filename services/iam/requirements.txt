@@ -1,0 +1,2 @@
+# gh-iam 服务依赖（base 之外无增量；P1 全部依赖在 requirements-base.txt）
+# 本文件保留为部署锚点（Dockerfile pip install -r）

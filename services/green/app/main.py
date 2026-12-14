@@ -5,7 +5,7 @@ import os
 
 from fastapi import Depends, Header, HTTPException
 
-from gh_common.web import create_app, Exception429
+from gh_common.web import create_app, gql_context
 from gh_common.scope import jwt_role
 from gh_common import alert_scope
 from gh_common.paging import clamp_page

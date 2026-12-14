@@ -1,0 +1,54 @@
+# gh-platform 本地基础件（P1：TiDB 换 MySQL 8 兼容态——TiDB 集群为 P2 多园区前升级项）
+# 凭据经 env_file 引用 gh-secrets（gen-secrets.sh 生成），本文件不含任何可用凭据字面量。
+services:
+  gh-tidb:
+    image: mysql:8.0
+    environment:
+      MYSQL_DATABASE: gh_biz
+      MYSQL_USER_FILE: /run/secrets/gh_tidb_user
+      MYSQL_PASSWORD_FILE: /run/secrets/gh_tidb_pass
+      MYSQL_ROOT_PASSWORD_FILE: /run/secrets/gh_root_pass
+    secrets:
+      - gh_tidb_user
+      - gh_tidb_pass
+      - gh_root_pass
+    ports: ["3306:3306"]
+    volumes: ["gh_tidb_data:/var/lib/mysql"]
+
+  gh-timescale:
+    image: timescale/timescaledb:latest-pg16
+    environment:
+      POSTGRES_DB: gh_ts
+      POSTGRES_USER_FILE: /run/secrets/gh_ts_user
+      POSTGRES_PASSWORD_FILE: /run/secrets/gh_ts_pass
+    secrets:
+      - gh_ts_user
+      - gh_ts_pass
+    ports: ["5432:5432"]
+    volumes: ["gh_ts_data:/var/lib/postgresql/data"]
+
+  gh-redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--requirepass", "${GH_REDIS_PASS}"]
+    environment:
+      GH_REDIS_PASS: ${GH_REDIS_PASS:?需在 env 中提供（gen-secrets.sh）}
+    ports: ["6379:6379"]
+
+  gh-mqtt:
+    image: eclipse-mosquitto:2
+    ports: ["31883:1883"]
+    volumes:
+      - "./k8s/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro"
+      - "gh_mqtt_data:/mosquitto/data"
+
+volumes:
+  gh_tidb_data:
+  gh_ts_data:
+  gh_mqtt_data:
+
+secrets:
+  gh_tidb_user: {file: ./k8s/gen/gh_tidb_user}
+  gh_tidb_pass: {file: ./k8s/gen/gh_tidb_pass}
+  gh_root_pass: {file: ./k8s/gen/gh_root_pass}
+  gh_ts_user: {file: ./k8s/gen/gh_ts_user}
+  gh_ts_pass: {file: ./k8s/gen/gh_ts_pass}

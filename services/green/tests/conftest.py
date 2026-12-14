@@ -26,6 +26,27 @@ def _isolate_app_package():
     yield
 
 
+@pytest.fixture(autouse=True)
+def _repin_service_path():
+    """运行时再钉一次：跨服务测试运行时 import app.* 前把本服务根钉回 sys.path 首位，
+    并清掉其他服务已缓存的 app 包（pytest_collectstart 只在收集时清理，运行时 import
+    仍可能命中其他服务缓存的 app 包——green/iam 串包实测）。"""
+    for _p in _OTHER_ROOTS:
+        while _p in sys.path:
+            sys.path.remove(_p)
+        if _p in sys.modules and _p == str(_SVC):
+            pass
+    for name in [n for n in sys.modules if n == "app" or n.startswith("app.")]:
+        f = getattr(sys.modules[name], "__file__", None)
+        if f is None or not Path(str(f)).resolve().is_relative_to(_OWN_APP):
+            del sys.modules[name]
+    while str(_SVC) in sys.path:
+        sys.path.remove(str(_SVC))
+    sys.path.insert(0, str(_SVC))
+    yield
+    # 还原由下一个用例的 autouse 再处理
+
+
 def pytest_collectstart(collector):
     path = getattr(collector, "path", None) or getattr(collector, "fspath", None)
     if path is None or not Path(str(path)).is_relative_to(_HERE):

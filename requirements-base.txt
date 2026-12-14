@@ -1,0 +1,14 @@
+# gh-platform 依赖锁定（P1；版本与 HSF 同源钉死项注明）
+fastapi==0.115.14
+starlette==0.46.2
+strawberry-graphql==0.254.1     # 与 HSF 同版（F2 形态契约）
+pydantic==2.10.6
+PyJWT==2.10.1                   # R-31 形态：HS256 冻结 + RS256 开关
+psycopg2-binary==2.9.10         # gh-timescale
+pymysql==1.1.1                  # gh-tidb (MySQL 8 兼容态；TiDB 集群 P2 升级)
+redis==5.2.1
+paho-mqtt==2.1.0
+cryptography==44.0.2
+prometheus-client==0.21.1
+uvicorn==0.34.0
+anyio==4.14.0
