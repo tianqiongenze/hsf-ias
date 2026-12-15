@@ -8,6 +8,8 @@ accepted=true + checksum；失败→accepted=false + 原因清单），docs/08 �
 import hashlib
 import json
 import os
+import urllib.parse
+import urllib.request
 
 from . import assemble
 
@@ -29,14 +31,52 @@ class StubTransport:
                 "transport": self.name}, True
 
 
-class RealTransport:                                      # pragma: no cover（三期不做网络联调）
-    """真实平台 HTTP 客户端占位（V-3：字段/地址/鉴权按监管平台接入规范补充后启用）。"""
+class RealTransport:
+    """真实平台 HTTP 客户端（D-1 批复后实施：省级平台通用规范——HTTPS + token 鉴权）。
+
+    接入形状（通用规范；指定平台后仅改 env 与适配参数，代码不变）：
+    - UPLINK_ENDPOINT：上报接口完整 URL（https://…），缺失即 RuntimeError（fail-closed）
+    - UPLINK_TOKEN：Bearer 鉴权 token（部署态凭据服务注入，不入仓库——CONVENTIONS §2）
+    - UPLINK_TIMEOUT：请求超时秒（默认 30）
+    响应契约：2xx 且 body JSON 含 accepted=true → 平台受理（ACKED）；否则 REJECTED + 原因。
+    网络异常/非 2xx/超时 → REJECTED（状态机重试面承接，transport 不自行重试）。
+    仅允许 http/https；host 必须在 UPLINK_ALLOWED_HOSTS 白名单（SSRF 边界，同 gh notify）。
+    """
 
     name = "real"
-    ENDPOINT = os.environ.get("UPLINK_ENDPOINT", "")
 
     def send(self, payload: dict) -> tuple[dict, bool]:
-        raise NotImplementedError("真实监管平台接入规范待甲方提供（docs/08 §3 显式不做）")
+        errors = assemble.validate_payload(payload)
+        if errors:
+            return {"accepted": False, "errors": errors[:10], "transport": self.name}, False
+        endpoint = os.environ.get("UPLINK_ENDPOINT", "")
+        if not endpoint:
+            raise RuntimeError("env UPLINK_ENDPOINT 未设置（fail-closed：真实通道必须显式配置）")
+        parsed = urllib.parse.urlparse(endpoint)
+        allowed = [h.strip().lower() for h in
+                   os.environ.get("UPLINK_ALLOWED_HOSTS", "").split(",") if h.strip()]
+        if parsed.scheme not in ("https",) or not parsed.hostname:
+            return {"accepted": False, "errors": ["endpoint 须为 https URL"], "transport": self.name}, False
+        if parsed.hostname.lower() not in allowed:
+            return {"accepted": False,
+                    "errors": [f"endpoint host 不在 UPLINK_ALLOWED_HOSTS 白名单：{parsed.hostname}"],
+                    "transport": self.name}, False
+        token = os.environ.get("UPLINK_TOKEN", "")
+        if not token:
+            raise RuntimeError("env UPLINK_TOKEN 未设置（fail-closed：凭据由部署态注入）")
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            endpoint, data=body,
+            headers={"Content-Type": "application/json", "Authorization": "Bearer " + token})
+        try:
+            with urllib.request.urlopen(req, timeout=int(os.environ.get("UPLINK_TIMEOUT", "30"))) as resp:
+                resp_body = json.loads(resp.read().decode("utf-8") or "{}")
+        except Exception as e:                            # noqa: BLE001 —— 状态机重试面承接
+            return {"accepted": False, "errors": [f"transport error: {type(e).__name__}"],
+                    "transport": self.name}, False
+        accepted = bool(resp_body.get("accepted"))
+        return {"accepted": accepted, "receipt": resp_body.get("receipt") or resp_body,
+                "transport": self.name}, accepted
 
 
 def send(payload: dict) -> tuple[dict, bool]:
